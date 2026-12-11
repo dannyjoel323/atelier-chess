@@ -2,19 +2,21 @@ import Foundation
 import SwiftUI
 
 public enum BoardEdition: String, CaseIterable, Codable, Identifiable, Sendable {
+    case cyber
+    case bubblegum
+    case ice
+    case acid
     case studio
-    case heritage
-    case vintage
-    case marble
 
     public var id: String { rawValue }
 
     public var title: String {
         switch self {
-        case .studio: return "Studio Alabaster & Obsidian"
-        case .heritage: return "Heritage Walnut & Boxwood"
-        case .vintage: return "Artisanal Patina Wood"
-        case .marble: return "Carrara & Nero Stone"
+        case .cyber: return "Cyber Grid"
+        case .bubblegum: return "Bubblegum Pop"
+        case .ice: return "Chrome Ice"
+        case .acid: return "Acid Rave"
+        case .studio: return "Classic Studio"
         }
     }
 }
@@ -111,6 +113,35 @@ public struct SavedProfileData: Codable, Sendable {
     public var motifFailed: [String: Int] = [:]
     public var motifSolved: [String: Int] = [:]
     public var customPuzzles: [ChessPuzzle] = []
+    // Arcade progression
+    public var gauntletCleared: Int = 0          // number of bosses beaten (0...6)
+    public var rushBest: Int = 0
+    public var bestCombo: Int = 0
+    public var achievements: [String] = []
+
+    public init() {}
+
+    // Tolerant decoding so profiles saved by older versions keep loading.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        rating = try c.decodeIfPresent(Int.self, forKey: .rating) ?? 1000
+        xp = try c.decodeIfPresent(Int.self, forKey: .xp) ?? 0
+        gamesPlayed = try c.decodeIfPresent(Int.self, forKey: .gamesPlayed) ?? 0
+        wins = try c.decodeIfPresent(Int.self, forKey: .wins) ?? 0
+        losses = try c.decodeIfPresent(Int.self, forKey: .losses) ?? 0
+        draws = try c.decodeIfPresent(Int.self, forKey: .draws) ?? 0
+        puzzlesSolved = try c.decodeIfPresent(Int.self, forKey: .puzzlesSolved) ?? 0
+        completedLessonIds = try c.decodeIfPresent([String].self, forKey: .completedLessonIds) ?? []
+        motifFailed = try c.decodeIfPresent([String: Int].self, forKey: .motifFailed) ?? [:]
+        motifSolved = try c.decodeIfPresent([String: Int].self, forKey: .motifSolved) ?? [:]
+        customPuzzles = try c.decodeIfPresent([ChessPuzzle].self, forKey: .customPuzzles) ?? []
+        gauntletCleared = try c.decodeIfPresent(Int.self, forKey: .gauntletCleared) ?? 0
+        rushBest = try c.decodeIfPresent(Int.self, forKey: .rushBest) ?? 0
+        bestCombo = try c.decodeIfPresent(Int.self, forKey: .bestCombo) ?? 0
+        achievements = try c.decodeIfPresent([String].self, forKey: .achievements) ?? []
+    }
+
+    public var level: Int { Progression.level(forXP: xp) }
 }
 
 @MainActor
@@ -120,7 +151,31 @@ public final class ChessAppState: ObservableObject {
     // Pure Gallery Window State
     @Published public var isInspectorOpen: Bool = false
     @Published public var activeTab: InspectorTab = .match
-    @Published public var boardEdition: BoardEdition = .studio {
+    @Published public var screen: AppScreen = .hub {
+        didSet { MusicPlayer.shared.setMood(hub: screen == .hub) }
+    }
+    @Published public var musicEnabled: Bool = true {
+        didSet {
+            MusicPlayer.shared.isEnabled = musicEnabled
+            UserDefaults.standard.set(musicEnabled, forKey: "atelier.music")
+        }
+    }
+    @Published public var session: GameSession = .quickMatch
+    @Published public var pieceSet: PieceSet = .chrome {
+        didSet { UserDefaults.standard.set(pieceSet.rawValue, forKey: "atelier.pieceSet") }
+    }
+    @Published public var studyMode: Bool = false
+    @Published public var moveToast: MoveToast? = nil
+    @Published public var moveFX: MoveFX? = nil
+    @Published public var combo: Int = 0
+    @Published public var matchXP: Int = 0
+    @Published public var matchResult: MatchResult? = nil
+    @Published public var rush: RushState? = nil
+    @Published public var bossIntro: AIPersonalityID? = nil
+    private var lostQueenThisGame = false
+    private var rushTimer: Timer? = nil
+    private var toastTask: Task<Void, Never>? = nil
+    @Published public var boardEdition: BoardEdition = .cyber {
         didSet { UserDefaults.standard.set(boardEdition.rawValue, forKey: "atelier.edition") }
     }
     @Published public var orientation: PieceColor = .white
@@ -220,6 +275,12 @@ public final class ChessAppState: ObservableObject {
            let parsed = BoardEdition(rawValue: ed) {
             self.boardEdition = parsed
         }
+        if UserDefaults.standard.object(forKey: "atelier.music") != nil {
+            self.musicEnabled = UserDefaults.standard.bool(forKey: "atelier.music")
+        }
+        if let ps = UserDefaults.standard.string(forKey: "atelier.pieceSet"), let parsed = PieceSet(rawValue: ps) {
+            self.pieceSet = parsed
+        }
         self.showCoordinates = UserDefaults.standard.bool(forKey: "atelier.coords")
         if UserDefaults.standard.object(forKey: "atelier.sound") != nil {
             self.soundEnabled = UserDefaults.standard.bool(forKey: "atelier.sound")
@@ -277,8 +338,8 @@ public final class ChessAppState: ObservableObject {
     }
 
     public func canPickUpPiece(at square: SquareCoord) -> Bool {
-        guard viewPly == nil, outcomeText == nil else { return false }
-        if playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
+        guard viewPly == nil, outcomeText == nil, matchResult == nil else { return false }
+        if !studyMode && playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
             return false
         }
         guard let p = position.piece(at: square) else { return false }
@@ -297,7 +358,7 @@ public final class ChessAppState: ObservableObject {
             return
         }
         if outcomeText != nil { return }
-        if playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
+        if !studyMode && playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
             return
         }
 
@@ -329,7 +390,7 @@ public final class ChessAppState: ObservableObject {
 
     public func tryDragMove(from: SquareCoord, to: SquareCoord) -> Bool {
         if viewPly != nil || outcomeText != nil { return false }
-        if playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
+        if !studyMode && playMode == .vsAI && (position.turn != playerColor || isAiThinking) && moveInterceptor == nil {
             return false
         }
         let matching = position.legalMoves(from: from).filter { $0.to == to }
@@ -397,8 +458,22 @@ public final class ChessAppState: ObservableObject {
             lastMoveAnimation = MoveAnimationSpec(from: move.from, to: move.to, rookFrom: rFrom, rookTo: rTo, id: UUID())
         }
 
+        let isMate: Bool = { if case .checkmate = afterPos.outcome { return true }; return false }()
+        moveFX = MoveFX(
+            id: UUID(), to: move.to, isCapture: move.isCapture, isCheck: afterPos.isInCheck(),
+            isMate: isMate, capturedColor: move.isCapture ? move.color.opposite : nil
+        )
+        if !studyMode, playMode == .vsAI, move.captured == .queen, move.color != playerColor {
+            lostQueenThisGame = true
+        }
+
+        if studyMode {
+            scheduleLiveEvaluation()
+            return
+        }
+
         startClockIfNeeded()
-        scheduleLiveEvaluation(previousPosition: beforePos, playedSan: san)
+        scheduleLiveEvaluation(previousPosition: beforePos, playedSan: san, playedUci: move.uci)
         saveAutosave()
 
         if afterPos.outcome.isOver {
@@ -437,7 +512,7 @@ public final class ChessAppState: ObservableObject {
         }
     }
 
-    private func scheduleLiveEvaluation(previousPosition: ChessPosition? = nil, playedSan: String? = nil) {
+    private func scheduleLiveEvaluation(previousPosition: ChessPosition? = nil, playedSan: String? = nil, playedUci: String? = nil) {
         evalTask?.cancel()
         let targetFen = displayedPosition.fen
         let prevEngine = currentAnalysis
@@ -450,6 +525,12 @@ public final class ChessAppState: ObservableObject {
             await MainActor.run {
                 self.previousAnalysis = prevEngine
                 self.currentAnalysis = res
+
+                if let prevPos = previousPosition, let san = playedSan, let uci = playedUci,
+                   let prevEng = prevEngine, prevEng.fen == prevPos.fen,
+                   self.playMode == .vsAI, prevPos.turn == self.playerColor, !self.studyMode {
+                    self.gradePlayerMove(before: prevEng, after: res, san: san, uci: uci, mover: prevPos.turn)
+                }
 
                 // Proactive coach insight on notable mistake when assistance is enabled
                 if assist != .off,
@@ -506,6 +587,13 @@ public final class ChessAppState: ObservableObject {
         stopClock()
         isAiThinking = false
         moveInterceptor = nil
+        studyMode = false
+        combo = 0
+        matchXP = 0
+        matchResult = nil
+        moveToast = nil
+        lostQueenThisGame = false
+        if session != .puzzleRush { stopRush() }
 
         if let m = mode { self.playMode = m }
         if let c = color { self.playerColor = c }
@@ -540,6 +628,9 @@ public final class ChessAppState: ObservableObject {
         aiTask?.cancel()
         isAiThinking = false
         guard let pos = ChessPosition(fen: fen) else { return }
+        stopClock()
+        self.studyMode = true
+        self.matchResult = nil
         self.position = pos
         self.history.removeAll()
         self.redoStack.removeAll()
@@ -754,13 +845,13 @@ public final class ChessAppState: ObservableObject {
                     self.clockWhiteSec = max(0, self.clockWhiteSec - 0.2)
                     if self.clockWhiteSec == 0 {
                         self.forcedOutcomeText = "Time out — Black wins"
-                        self.stopClock()
+                        self.recordMatchOutcome(.checkmate(winner: .black))
                     }
                 } else {
                     self.clockBlackSec = max(0, self.clockBlackSec - 0.2)
                     if self.clockBlackSec == 0 {
                         self.forcedOutcomeText = "Time out — White wins"
-                        self.stopClock()
+                        self.recordMatchOutcome(.checkmate(winner: .white))
                     }
                 }
             }
@@ -769,26 +860,352 @@ public final class ChessAppState: ObservableObject {
 
     private func recordMatchOutcome(_ out: GameOutcome) {
         stopClock()
+        aiTask?.cancel()
+        isAiThinking = false
+        guard !studyMode, matchResult == nil else { return }
         profile.gamesPlayed += 1
+        let levelBefore = profile.level
+        let unlockedBefore = unlockedNames()
+
+        var kind: MatchResult.Kind = .draw
+        var headline = "DRAW"
+        var detail = outcomeText ?? out.label
+        var xp = matchXP
+        var nextBoss: AIPersonalityID? = nil
+
         switch out {
         case .checkmate(let winner):
             if playMode == .vsAI {
                 if winner == playerColor {
-                    profile.wins += 1; profile.rating += 16; profile.xp += 65
+                    kind = .win
+                    profile.wins += 1
+                    profile.rating += 8 + max(0, (personality.elo - profile.rating) / 40)
+                    xp += 60 + personality.elo / 40
+                    headline = "YOU WIN!"
+                    grantAchievement("first-win")
+                    if lostQueenThisGame { grantAchievement("smother") }
+                    if case .gauntlet(let stage) = session {
+                        detail = "\(personality.shortName): “\(personality.defeatLine)”"
+                        xp += 80 * (stage + 1)
+                        if stage + 1 > profile.gauntletCleared { profile.gauntletCleared = stage + 1 }
+                        if profile.gauntletCleared >= 3 { grantAchievement("gauntlet-3") }
+                        if stage + 1 < Gauntlet.bosses.count {
+                            nextBoss = Gauntlet.bosses[stage + 1]
+                        } else {
+                            grantAchievement("gauntlet-6")
+                            headline = "CHAMPION!"
+                        }
+                    }
                 } else {
-                    profile.losses += 1; profile.rating = max(400, profile.rating - 12); profile.xp += 20
+                    kind = .loss
+                    profile.losses += 1
+                    profile.rating = max(400, profile.rating - 8)
+                    xp += 20
+                    headline = "DEFEAT"
+                    if case .gauntlet = session { detail = "\(personality.shortName): “\(personality.taunt)”" }
                 }
+            } else {
+                kind = .win
+                headline = "\(winner.displayName.uppercased()) WINS"
+                xp += 25
             }
         case .stalemate, .insufficientMaterial, .threefoldRepetition, .fiftyMoveRule:
-            profile.draws += 1; profile.xp += 35
+            profile.draws += 1
+            xp += 35
         case .ongoing:
-            break
+            return
         }
+
+        profile.xp += xp
+        let levelAfter = profile.level
+        if levelAfter >= 5 { grantAchievement("level-5") }
+        let newUnlocks = unlockedNames().filter { !unlockedBefore.contains($0) }
+        let freshAchievements = pendingAchievements
+        pendingAchievements = []
         saveProfile()
         saveAutosave()
+
+        switch kind {
+        case .win: SoundPlayer.shared.playWin()
+        case .loss: SoundPlayer.shared.playLose()
+        default: SoundPlayer.shared.playCombo(level: 1)
+        }
+        if levelAfter > levelBefore { SoundPlayer.shared.playLevelUp() }
+
+        let result = MatchResult(
+            kind: kind, headline: headline, detail: detail, xpGained: xp,
+            leveledUpTo: levelAfter > levelBefore ? levelAfter : nil,
+            unlocked: newUnlocks, newAchievements: freshAchievements, nextBoss: nextBoss
+        )
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 900_000_000)
+            self.matchResult = result
+        }
     }
 
+    // MARK: - Arcade flow
+
+    private var pendingAchievements: [String] = []
+
+    private func grantAchievement(_ id: String) {
+        guard !profile.achievements.contains(id) else { return }
+        profile.achievements.append(id)
+        if let a = Achievement.all.first(where: { $0.id == id }) { pendingAchievements.append(a.title) }
+    }
+
+    private func unlockedNames() -> [String] {
+        let lvl = profile.level
+        return BoardEdition.allCases.filter { $0.unlockLevel <= lvl }.map { "Board: \($0.title)" }
+            + PieceSet.allCases.filter { $0.unlockLevel <= lvl }.map { "Pieces: \($0.title)" }
+    }
+
+    public func isUnlocked(_ edition: BoardEdition) -> Bool { edition.unlockLevel <= profile.level }
+    public func isUnlocked(_ set: PieceSet) -> Bool { set.unlockLevel <= profile.level }
+
+    public func startQuickMatch(personality p: AIPersonalityID, color: PieceColor, tc: TimeControlOption) {
+        session = .quickMatch
+        startNewGame(mode: .vsAI, color: color, personality: p, tc: tc)
+        screen = .game
+        isInspectorOpen = false
+        SoundPlayer.shared.playStart()
+    }
+
+    public func startGauntlet(stage: Int) {
+        let st = max(0, min(stage, Gauntlet.bosses.count - 1))
+        session = .gauntlet(stage: st)
+        startNewGame(mode: .vsAI, color: .white, personality: Gauntlet.bosses[st], tc: Gauntlet.timeControl)
+        screen = .game
+        isInspectorOpen = false
+        bossIntro = Gauntlet.bosses[st]
+        SoundPlayer.shared.playStart()
+        Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            if self.bossIntro == Gauntlet.bosses[st] { self.bossIntro = nil }
+        }
+    }
+
+    public func startPassAndPlay(tc: TimeControlOption) {
+        session = .passAndPlay
+        startNewGame(mode: .passAndPlay, color: .white, tc: tc)
+        screen = .game
+        isInspectorOpen = false
+        SoundPlayer.shared.playStart()
+    }
+
+    public func startTraining(tab: InspectorTab = .learn) {
+        session = .training
+        startNewGame(mode: .vsAI, color: .white, tc: .untimed)
+        studyMode = true
+        screen = .game
+        activeTab = tab
+        isInspectorOpen = true
+    }
+
+    public func rematch() {
+        switch session {
+        case .gauntlet(let st): startGauntlet(stage: st)
+        case .puzzleRush: startPuzzleRush()
+        case .passAndPlay: startPassAndPlay(tc: timeControl)
+        default: startQuickMatch(personality: personality, color: playerColor, tc: timeControl)
+        }
+    }
+
+    public func goToHub() {
+        aiTask?.cancel()
+        isAiThinking = false
+        stopClock()
+        stopRush()
+        moveInterceptor = nil
+        matchResult = nil
+        bossIntro = nil
+        isInspectorOpen = false
+        screen = .hub
+    }
+
+    // MARK: - Move grading & combos
+
+    private func gradePlayerMove(before: EngineAnalysis, after: EngineAnalysis, san: String, uci: String, mover: PieceColor) {
+        let wpLoss = mover == .white
+            ? max(0, before.winProbWhite - after.winProbWhite)
+            : max(0, after.winProbWhite - before.winProbWhite)
+        let cls = PositionAnalyzer.classifyMove(winProbLoss: wpLoss, isBest: before.bestMoveUci == uci)
+        switch cls {
+        case .best, .brilliant:
+            combo += 1
+            matchXP += 4 + combo
+        case .excellent:
+            combo += 1
+            matchXP += 3
+        case .good, .book:
+            matchXP += 1
+        case .inaccuracy:
+            combo = 0
+        case .mistake, .blunder:
+            combo = 0
+        }
+        if combo > profile.bestCombo { profile.bestCombo = combo }
+        if combo >= 5 { grantAchievement("combo-5") }
+
+        let toast: MoveToast?
+        switch cls {
+        case .best, .brilliant:
+            toast = combo >= 3
+                ? MoveToast(title: "COMBO ×\(combo)", subtitle: "\(san) · best move", style: .combo)
+                : MoveToast(title: "BEST MOVE", subtitle: san, style: .great)
+        case .excellent:
+            toast = combo >= 3
+                ? MoveToast(title: "COMBO ×\(combo)", subtitle: "\(san) · excellent", style: .combo)
+                : MoveToast(title: "EXCELLENT", subtitle: san, style: .good)
+        case .inaccuracy:
+            toast = MoveToast(title: "INACCURACY", subtitle: "\(san) · best was \(before.bestMoveSan)", style: .warn)
+        case .mistake:
+            toast = MoveToast(title: "MISTAKE", subtitle: "\(san) · best was \(before.bestMoveSan)", style: .warn)
+        case .blunder:
+            toast = MoveToast(title: "BLUNDER!!", subtitle: "\(san) · best was \(before.bestMoveSan)", style: .bad)
+        default:
+            toast = nil
+        }
+        if let toast {
+            showToast(toast)
+            if toast.style == .combo { SoundPlayer.shared.playCombo(level: combo) }
+            if toast.style == .bad { SoundPlayer.shared.playLose() }
+        }
+    }
+
+    public func showToast(_ toast: MoveToast) {
+        toastTask?.cancel()
+        moveToast = toast
+        toastTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 1_700_000_000)
+            if Task.isCancelled { return }
+            if self.moveToast?.id == toast.id { self.moveToast = nil }
+        }
+    }
+
+    // MARK: - Puzzle Rush
+
+    public var rushPool: [ChessPuzzle] { profile.customPuzzles + ChessLibrary.puzzles }
+
+    public var currentRushPuzzle: ChessPuzzle? {
+        guard let r = rush, !r.order.isEmpty else { return nil }
+        return rushPool[r.order[r.cursor % r.order.count] % rushPool.count]
+    }
+
+    public func startPuzzleRush() {
+        session = .puzzleRush
+        startNewGame(mode: .vsAI, color: .white, tc: .untimed)
+        var r = RushState()
+        // Easier puzzles first, then shuffled harder ones.
+        let pool = rushPool
+        r.order = pool.indices.sorted { pool[$0].rating < pool[$1].rating }
+        rush = r
+        screen = .game
+        isInspectorOpen = false
+        loadRushPuzzle()
+        SoundPlayer.shared.playStart()
+        rushTimer?.invalidate()
+        rushTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, var r = self.rush, !r.isOver else { return }
+                r.timeLeft = max(0, r.timeLeft - 0.1)
+                self.rush = r
+                if r.timeLeft <= 0 { self.finishRush() }
+            }
+        }
+    }
+
+    private func loadRushPuzzle() {
+        guard let pz = currentRushPuzzle else { return }
+        loadStudyPosition(fen: pz.fen)
+        rush?.step = 0
+        moveInterceptor = { [weak self] move, _ in
+            guard let self, var r = self.rush, !r.isOver, let pz = self.currentRushPuzzle else { return false }
+            guard r.step < pz.solutionUci.count else { return false }
+            if move.uci == pz.solutionUci[r.step] {
+                let next = r.step + 1
+                if next >= pz.solutionUci.count {
+                    r.score += 1
+                    r.cursor += 1
+                    self.rush = r
+                    self.profile.puzzlesSolved += 1
+                    self.showToast(MoveToast(title: "SOLVED +1", subtitle: "Score \(r.score)", style: .great))
+                    SoundPlayer.shared.playCombo(level: min(6, r.score))
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+                        guard let self, self.rush?.isOver == false else { return }
+                        self.loadRushPuzzle()
+                    }
+                } else {
+                    r.step = next + 1
+                    self.rush = r
+                    let reply = pz.solutionUci[next]
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        guard let self else { return }
+                        let saved = self.moveInterceptor
+                        self.moveInterceptor = nil
+                        _ = self.playSanOrUci(reply)
+                        self.moveInterceptor = saved
+                    }
+                }
+                return true
+            } else {
+                r.strikes += 1
+                r.cursor += 1
+                self.rush = r
+                self.showToast(MoveToast(title: "STRIKE \(r.strikes)/\(RushState.maxStrikes)", subtitle: "Answer: \(pz.solutionUci[r.step])", style: .bad))
+                SoundPlayer.shared.playLose()
+                if r.strikes >= RushState.maxStrikes {
+                    self.finishRush()
+                } else {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                        guard let self, self.rush?.isOver == false else { return }
+                        self.loadRushPuzzle()
+                    }
+                }
+                return false
+            }
+        }
+    }
+
+    private func finishRush() {
+        guard var r = rush, !r.isOver else { return }
+        r.isOver = true
+        rush = r
+        rushTimer?.invalidate()
+        rushTimer = nil
+        moveInterceptor = nil
+        let levelBefore = profile.level
+        let isBest = r.score > profile.rushBest
+        if isBest { profile.rushBest = r.score }
+        if r.score >= 5 { grantAchievement("rush-5") }
+        if r.score >= 12 { grantAchievement("rush-12") }
+        let xp = r.score * 15
+        profile.xp += xp
+        if profile.level >= 5 { grantAchievement("level-5") }
+        let fresh = pendingAchievements
+        pendingAchievements = []
+        saveProfile()
+        SoundPlayer.shared.playWin()
+        matchResult = MatchResult(
+            kind: .rushOver,
+            headline: isBest ? "NEW RECORD!" : "TIME!",
+            detail: "You solved \(r.score) puzzle\(r.score == 1 ? "" : "s") · best \(profile.rushBest)",
+            xpGained: xp,
+            leveledUpTo: profile.level > levelBefore ? profile.level : nil,
+            unlocked: [], newAchievements: fresh, nextBoss: nil
+        )
+    }
+
+    private func stopRush() {
+        rushTimer?.invalidate()
+        rushTimer = nil
+        rush = nil
+    }
+
+    /// Set by the --snapshot harness so scripted play-tests never touch the real profile/autosave.
+    public static var isSandbox = false
+
     private func saveAutosave() {
+        guard !Self.isSandbox else { return }
         let pgn = ChessPosition.formatPGN(movesSan: history.map(\.san))
         let dict: [String: String] = [
             "fen": position.fen,
@@ -804,6 +1221,7 @@ public final class ChessAppState: ObservableObject {
     }
 
     public func saveProfile() {
+        guard !Self.isSandbox else { return }
         if let data = try? JSONEncoder().encode(profile) {
             try? data.write(to: Self.dataDirectoryURL.appendingPathComponent("profile.json"))
         }

@@ -1,10 +1,12 @@
 # Atelier Chess
 
-A native macOS chess studio with a calm, gallery-style design. You look straight down at a physical board, with realistic overhead pieces on a warm cream canvas. It comes with the **Stockfish 19** engine and a personal chess coach that explains *why* a move is weak, not just that it is.
+A native macOS chess arcade in full **Y2K / Millennium** style: neon grid horizons, liquid-chrome type, glossy jelly buttons and a set of **Blender-rendered** pieces (iridescent pearl chrome vs. grape candy acrylic, or ice jelly vs. black holo chrome). It comes with the **Stockfish 19** engine, a boss-rush Gauntlet, Puzzle Rush, live move-quality combos, XP levels with unlockable themes, and a personal coach that explains *why* a move is weak.
 
 Built with Swift, AppKit, SwiftUI and CoreGraphics. It is not a web wrapper.
 
-![Atelier Chess — Studio edition](docs/screenshots/board_clean.png)
+![Atelier Chess — Millennium hub](docs/screenshots/hub.png)
+
+![Gauntlet game](docs/screenshots/game_cyber.png)
 
 ## Download
 
@@ -15,6 +17,24 @@ Built with Swift, AppKit, SwiftUI and CoreGraphics. It is not a web wrapper.
 3. The build is ad-hoc signed (not notarized), so the first time you open it, **right-click the app → Open**, then confirm.
 
 Requirements: macOS 14 or later, plus [Node.js](https://nodejs.org) (`/usr/local/bin/node` or `/opt/homebrew/bin/node`), which runs the bundled Stockfish 19 WebAssembly engine. Without Node the app still works, but engine-backed features are unavailable.
+
+## What's new in 2.0 — Millennium Edition
+
+- **Arcade hub**: player card with level, rank, ELO and XP bar; mode tiles; Gauntlet ladder; style locker; achievements.
+- **Gauntlet**: beat six AI bosses in a row (Elena → Tigran → Mikhail → Anatoly → Judit → Magnus), each with a boss intro, taunts and a defeat line.
+- **Puzzle Rush**: 3:00 on the clock, 3 strikes, best score saved.
+- **Live move grading**: Stockfish grades each of your moves (BEST MOVE, EXCELLENT, BLUNDER!!) and chains good moves into **COMBO ×N** for bonus XP.
+- **Progression**: XP levels unlock board themes (Cyber Grid, Bubblegum Pop, Chrome Ice, Acid Rave, Classic Studio) and the Holo piece set; 8 achievements.
+- **Juice**: sparkle bursts on captures, board shake on checks, confetti on mate, synth sound kit, and an arcade music loop.
+- **Game HUD**: player and boss cards with clocks, captured pieces and material count, plus a holographic eval bar.
+
+### Regenerating the 3D pieces
+
+The pieces are modelled procedurally in Blender (lathe profiles, a sculpted bezier knight, boolean crenels) and rendered with Cycles:
+
+```bash
+bash scripts/blender/render_all.sh     # writes Assets/Pieces/<set>/<color><kind>.png + manifest.json
+```
 
 ## Features
 
@@ -35,21 +55,24 @@ Requirements: macOS 14 or later, plus [Node.js](https://nodejs.org) (`/usr/local
 - Stockfish 19 evaluation, opening identification, interactive lessons, famous historical games, and 20 tactical and mate puzzles.
 - Paste any PGN (or your current game) for a Stockfish-backed post-game review.
 
-| Heritage Walnut & Boxwood | Side drawer |
+| Bubblegum Pop + Holo pieces | Side drawer |
 | --- | --- |
-| ![Heritage edition](docs/screenshots/board_wood.png) | ![Inspector drawer](docs/screenshots/board_inspector.png) |
+| ![Bubblegum](docs/screenshots/game_bubblegum.png) | ![Drawer](docs/screenshots/game_drawer.png) |
 
 ## Keyboard shortcuts
 
 | Shortcut | Action |
 | --- | --- |
-| `⌘N` | New match |
+| `⇧⌘H` | Arcade hub |
+| `⌘N` | Rematch / new match |
+| `⌘G` | Gauntlet |
+| `⌘R` | Puzzle Rush |
 | `⌘Z` / `⇧⌘Z` | Undo / redo move |
 | `⌘F` | Flip board |
 | `⌘K` | Toggle side drawer |
 | `⌘L` | Toggle coordinates |
 | `⌘B` | Toggle blindfold mode |
-| `⌘1`–`⌘4` | Switch board edition |
+| `⌘1`–`⌘5` | Switch board theme (if unlocked) |
 | `⌘,` | Preferences |
 
 ## Build from source

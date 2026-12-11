@@ -1,8 +1,8 @@
 import AppKit
 import Foundation
 
-/// High-craft Retina CoreGraphics renderer modeling a real overhead studio photograph
-/// of a physical chessboard and weighted Staunton pieces on a warm gallery table (#F4F1E8).
+/// Y2K board renderer: glossy themed squares inside a chrome bezel, Blender-rendered
+/// piece sprites, neon move hints and a particle layer for captures, checks and mates.
 @MainActor
 public final class PhysicalBoardView: NSView {
     public var state: ChessAppState {
@@ -14,18 +14,33 @@ public final class PhysicalBoardView: NSView {
     private var dragPoint: CGPoint? = nil
     private var pointerDownPoint: CGPoint? = nil
     private var pointerDownWasSelected: Bool = false
+    private var hoverSquare: SquareCoord? = nil
 
     private var animFrom: SquareCoord? = nil
     private var animTo: SquareCoord? = nil
     private var animRookFrom: SquareCoord? = nil
     private var animRookTo: SquareCoord? = nil
     private var animProgress: CGFloat = 1.0
-    private var animTimer: Timer? = nil
     private var lastAnimatedUUID: UUID? = nil
+    private var lastFXUUID: UUID? = nil
 
-    // Cached subtle noise grain CGImage + cached static board/frame CGImage for 120Hz performance
-    private static let woodGrainImage: CGImage? = createGrainCGImage(size: 256, lines: true)
-    private static let stoneGrainImage: CGImage? = createGrainCGImage(size: 256, lines: false)
+    // Effects
+    private struct Particle {
+        var pos: CGPoint
+        var vel: CGVector
+        var life: CGFloat
+        var maxLife: CGFloat
+        var size: CGFloat
+        var color: CGColor
+        var spin: CGFloat
+        var isRing: Bool = false
+    }
+    private var particles: [Particle] = []
+    private var shake: CGFloat = 0
+    private var checkPulse: CGFloat = 0
+    private var frameTimer: Timer? = nil
+    private var lastTick = CACurrentMediaTime()
+
     private var cachedBoardImage: CGImage? = nil
     private var cachedBoardKey: String = ""
 
@@ -33,13 +48,31 @@ public final class PhysicalBoardView: NSView {
         self.state = state
         super.init(frame: .zero)
         wantsLayer = true
+        layer?.backgroundColor = .clear
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    public override var isOpaque: Bool { false }
+    public override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseMoved, .activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self))
     }
+
+    private var didInitialSync = false
 
     public func syncAnimationIfNeeded() {
+        // A freshly created board (or one with no size yet) adopts the current move/FX without replaying it.
+        if !didInitialSync || bounds.width < 10 {
+            didInitialSync = bounds.width >= 10
+            lastAnimatedUUID = state.lastMoveAnimation?.id
+            lastFXUUID = state.moveFX?.id
+            needsDisplay = true
+            return
+        }
         if let anim = state.lastMoveAnimation, anim.id != lastAnimatedUUID {
             lastAnimatedUUID = anim.id
             animFrom = anim.from
@@ -47,24 +80,98 @@ public final class PhysicalBoardView: NSView {
             animRookFrom = anim.rookFrom
             animRookTo = anim.rookTo
             animProgress = 0.0
-            animTimer?.invalidate()
-            animTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] t in
-                Task { @MainActor in
-                    guard let self else { t.invalidate(); return }
-                    self.animProgress = min(1.0, self.animProgress + 0.085)
-                    self.needsDisplay = true
-                    if self.animProgress >= 1.0 {
-                        t.invalidate()
-                        self.animTimer = nil
-                        self.animFrom = nil
-                        self.animTo = nil
-                        self.animRookFrom = nil
-                        self.animRookTo = nil
-                    }
-                }
-            }
+            startTicking()
+        }
+        if let fx = state.moveFX, fx.id != lastFXUUID {
+            lastFXUUID = fx.id
+            spawnFX(fx)
         }
         needsDisplay = true
+    }
+
+    // MARK: - Frame loop
+
+    private func startTicking() {
+        guard frameTimer == nil else { return }
+        lastTick = CACurrentMediaTime()
+        frameTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.tick() }
+        }
+    }
+
+    private func tick() {
+        let now = CACurrentMediaTime()
+        let dt = CGFloat(min(0.05, now - lastTick))
+        lastTick = now
+
+        if animProgress < 1 {
+            animProgress = min(1, animProgress + dt / 0.26)
+            if animProgress >= 1 { animFrom = nil; animTo = nil; animRookFrom = nil; animRookTo = nil }
+        }
+        for i in particles.indices {
+            particles[i].pos.x += particles[i].vel.dx * dt
+            particles[i].pos.y += particles[i].vel.dy * dt
+            if !particles[i].isRing { particles[i].vel.dy -= 520 * dt }   // gravity (AppKit y-up)
+            particles[i].vel.dx *= (1 - 1.6 * dt)
+            particles[i].life -= dt
+            particles[i].spin += dt * 6
+        }
+        particles.removeAll { $0.life <= 0 }
+        shake = max(0, shake - dt * 2.8)
+        checkPulse = max(0, checkPulse - dt * 0.9)
+
+        let busy = animProgress < 1 || !particles.isEmpty || shake > 0 || checkPulse > 0
+        needsDisplay = true
+        if !busy {
+            frameTimer?.invalidate()
+            frameTimer = nil
+        }
+    }
+
+    private func spawnFX(_ fx: MoveFX) {
+        let layout = computeLayout()
+        let r = rectForSquare(fx.to, layout: layout)
+        let c = CGPoint(x: r.midX, y: r.midY)
+        let sq = layout.squareSize
+        let palette = BoardPalette.forEdition(state.boardEdition)
+
+        // Landing ripple
+        particles.append(Particle(pos: c, vel: .zero, life: 0.45, maxLife: 0.45, size: sq * 0.9, color: palette.accent, spin: 0, isRing: true))
+
+        if fx.isCapture {
+            let colors: [CGColor] = [
+                NSColor(calibratedRed: 1.0, green: 0.31, blue: 0.85, alpha: 1).cgColor,
+                NSColor(calibratedRed: 0.37, green: 0.95, blue: 1.0, alpha: 1).cgColor,
+                NSColor(calibratedRed: 0.78, green: 1.0, blue: 0.24, alpha: 1).cgColor,
+                NSColor.white.cgColor,
+            ]
+            for i in 0..<34 {
+                let a = CGFloat.random(in: 0..<(2 * .pi))
+                let spd = CGFloat.random(in: 160...520) * (sq / 80)
+                particles.append(Particle(
+                    pos: c, vel: CGVector(dx: cos(a) * spd, dy: sin(a) * spd + 220),
+                    life: CGFloat.random(in: 0.5...0.95), maxLife: 0.95,
+                    size: CGFloat.random(in: 4...11) * (sq / 80), color: colors[i % colors.count], spin: a
+                ))
+            }
+            shake = max(shake, 0.35)
+        }
+        if fx.isCheck { checkPulse = 1; shake = max(shake, 0.6) }
+        if fx.isMate {
+            shake = 1.0
+            let w = bounds.width
+            for i in 0..<140 {
+                let x = CGFloat.random(in: 0...w)
+                particles.append(Particle(
+                    pos: CGPoint(x: x, y: bounds.height + CGFloat.random(in: 0...120)),
+                    vel: CGVector(dx: CGFloat.random(in: -90...90), dy: CGFloat.random(in: -200 ... -40)),
+                    life: CGFloat.random(in: 1.4...2.6), maxLife: 2.6,
+                    size: CGFloat.random(in: 6...14), color: [palette.accent, palette.accent2, NSColor.white.cgColor][i % 3],
+                    spin: CGFloat(i)
+                ))
+            }
+        }
+        startTicking()
     }
 
     // MARK: - Board Geometry
@@ -76,15 +183,14 @@ public final class PhysicalBoardView: NSView {
     }
 
     private func computeLayout() -> BoardLayout {
-        let padH: CGFloat = min(bounds.width, bounds.height) * 0.085
-        let maxSide = max(240, min(bounds.width - padH * 2, bounds.height - padH * 2))
-        let outerSide = floor(maxSide)
-        let frameBorder = floor(outerSide * 0.056)
+        // Leave headroom above the top rank for tall sprites.
+        let side = max(240, min(bounds.width - 16, bounds.height - 30))
+        let outerSide = floor(side)
+        let frameBorder = floor(outerSide * 0.045)
         let gridSide = outerSide - frameBorder * 2
         let sq = gridSide / 8.0
-
         let originX = floor((bounds.width - outerSide) * 0.5)
-        let originY = floor((bounds.height - outerSide) * 0.5)
+        let originY = floor((bounds.height - outerSide) * 0.5) - 8
         let frameRect = CGRect(x: originX, y: originY, width: outerSide, height: outerSide)
         let gridRect = CGRect(x: originX + frameBorder, y: originY + frameBorder, width: gridSide, height: gridSide)
         return BoardLayout(frameRect: frameRect, gridRect: gridRect, squareSize: sq)
@@ -96,8 +202,7 @@ public final class PhysicalBoardView: NSView {
         return CGRect(
             x: layout.gridRect.minX + CGFloat(col) * layout.squareSize,
             y: layout.gridRect.minY + CGFloat(row) * layout.squareSize,
-            width: layout.squareSize,
-            height: layout.squareSize
+            width: layout.squareSize, height: layout.squareSize
         )
     }
 
@@ -111,7 +216,17 @@ public final class PhysicalBoardView: NSView {
         return SquareCoord(file: file, rank: rank)
     }
 
-    // MARK: - Mouse Click & Drag Interaction
+    // MARK: - Mouse
+
+    public override func mouseMoved(with event: NSEvent) {
+        let sq = squareAtPoint(convert(event.locationInWindow, from: nil), layout: computeLayout())
+        if sq != hoverSquare { hoverSquare = sq; needsDisplay = true }
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        hoverSquare = nil
+        needsDisplay = true
+    }
 
     public override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
@@ -128,12 +243,14 @@ public final class PhysicalBoardView: NSView {
             draggingFrom = sq
             dragPoint = pt
             state.beginDragSelection(at: sq)
+            SoundPlayer.shared.playPickup()
         }
     }
 
     public override func mouseDragged(with event: NSEvent) {
         guard draggingFrom != nil else { return }
         dragPoint = convert(event.locationInWindow, from: nil)
+        hoverSquare = squareAtPoint(dragPoint!, layout: computeLayout())
         needsDisplay = true
     }
 
@@ -141,7 +258,6 @@ public final class PhysicalBoardView: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         let layout = computeLayout()
         let clickedSq = squareAtPoint(pt, layout: layout)
-
         let dragDist = pointerDownPoint.map { hypot(pt.x - $0.x, pt.y - $0.y) } ?? 0
         let wasSelectedBeforeDown = pointerDownWasSelected
         pointerDownWasSelected = false
@@ -154,7 +270,6 @@ public final class PhysicalBoardView: NSView {
                 needsDisplay = true
                 return
             }
-            // Dropped back on origin or illegal square
             needsDisplay = true
             return
         }
@@ -177,556 +292,240 @@ public final class PhysicalBoardView: NSView {
 
     public override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let palette = EditionPalette.forEdition(state.boardEdition)
+        let palette = BoardPalette.forEdition(state.boardEdition)
         let layout = computeLayout()
         let scaleFactor = window?.backingScaleFactor ?? 2.0
 
-        // 1. Cached Static Gallery Background + Cabinet Frame + 64 Textured Squares + Coordinates
+        ctx.saveGState()
+        if shake > 0 {
+            let amp = shake * shake * layout.squareSize * 0.09
+            let t = CACurrentMediaTime() * 60
+            ctx.translateBy(x: CGFloat(sin(t * 1.7)) * amp, y: CGFloat(cos(t * 2.3)) * amp)
+        }
+
+        // 1. Cached static board (bezel + squares + coordinates)
         let cacheKey = "\(Int(bounds.width))x\(Int(bounds.height))-\(scaleFactor)-\(state.boardEdition.rawValue)-\(state.orientation.rawValue)-\(state.showCoordinates)"
         if cachedBoardKey != cacheKey || cachedBoardImage == nil {
             cachedBoardKey = cacheKey
             cachedBoardImage = renderStaticBoardImage(layout: layout, palette: palette, scale: scaleFactor)
         }
-        if let bgImg = cachedBoardImage {
-            ctx.draw(bgImg, in: bounds)
-        } else {
-            ctx.setFillColor(palette.tableColor)
-            ctx.fill(bounds)
-        }
+        if let bgImg = cachedBoardImage { ctx.draw(bgImg, in: bounds) }
 
-        // 2. Dynamic Quiet Highlights (Last move, Selection, Check, Legal Dots/Rings)
+        // 2. Highlights
         let pos = state.displayedPosition
         let lastMove = state.lastMoveSquares
         let checkedKing = state.checkedKingSquare
         let legalSet = Set(state.legalTargets.map(\.to))
         let captureSet = Set(state.legalTargets.filter(\.isCapture).map(\.to))
+        let time = CACurrentMediaTime()
 
         for rank in 0..<8 {
             for file in 0..<8 {
                 guard let sq = SquareCoord(file: file, rank: rank) else { continue }
                 let rect = rectForSquare(sq, layout: layout)
+                let center = CGPoint(x: rect.midX, y: rect.midY)
 
                 if let lm = lastMove, lm.from == sq || lm.to == sq {
                     ctx.setFillColor(palette.lastMoveTint)
                     ctx.fill(rect)
                 }
-
                 if state.selectedSquare == sq {
                     ctx.setFillColor(palette.selectedTint)
                     ctx.fill(rect)
+                    ctx.setStrokeColor(palette.accent)
+                    ctx.setLineWidth(max(2, layout.squareSize * 0.04))
+                    ctx.stroke(rect.insetBy(dx: layout.squareSize * 0.03, dy: layout.squareSize * 0.03))
                 }
-
+                if hoverSquare == sq, legalSet.contains(sq) || state.canPickUpPiece(at: sq) {
+                    ctx.setFillColor(palette.hoverTint)
+                    ctx.fill(rect)
+                }
                 if checkedKing == sq {
-                    let grad = CGGradient(
-                        colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                        colors: [
-                            NSColor(calibratedRed: 0.78, green: 0.16, blue: 0.16, alpha: 0.45).cgColor,
-                            NSColor(calibratedRed: 0.78, green: 0.16, blue: 0.16, alpha: 0.0).cgColor
-                        ] as CFArray,
-                        locations: [0, 1]
-                    )!
-                    let center = CGPoint(x: rect.midX, y: rect.midY)
-                    ctx.drawRadialGradient(grad, startCenter: center, startRadius: 2, endCenter: center, endRadius: rect.width * 0.55, options: [])
+                    let pulse = 0.55 + 0.45 * CGFloat(sin(time * 7)) * 0.5 + checkPulse * 0.4
+                    let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [
+                        NSColor(calibratedRed: 1, green: 0.18, blue: 0.35, alpha: 0.85 * pulse).cgColor,
+                        NSColor(calibratedRed: 1, green: 0.18, blue: 0.35, alpha: 0).cgColor,
+                    ] as CFArray, locations: [0, 1])!
+                    ctx.drawRadialGradient(grad, startCenter: center, startRadius: 2, endCenter: center,
+                                           endRadius: rect.width * (0.62 + checkPulse * 0.4), options: [])
                 }
-
-                // Legal move markers (includes En Passant capture rings)
                 if legalSet.contains(sq) {
-                    let center = CGPoint(x: rect.midX, y: rect.midY)
+                    ctx.saveGState()
+                    ctx.setShadow(offset: .zero, blur: layout.squareSize * 0.18, color: palette.accent)
                     if captureSet.contains(sq) {
-                        ctx.setStrokeColor(palette.legalInk)
-                        ctx.setLineWidth(max(2.0, layout.squareSize * 0.055))
-                        ctx.strokeEllipse(in: rect.insetBy(dx: layout.squareSize * 0.1, dy: layout.squareSize * 0.1))
+                        ctx.setStrokeColor(palette.accent2)
+                        ctx.setLineWidth(max(2.5, layout.squareSize * 0.06))
+                        ctx.strokeEllipse(in: rect.insetBy(dx: layout.squareSize * 0.08, dy: layout.squareSize * 0.08))
                     } else {
-                        let r = layout.squareSize * 0.125
+                        let r = layout.squareSize * 0.13
                         ctx.setFillColor(palette.legalInk)
                         ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
                     }
+                    ctx.restoreGState()
                 }
             }
         }
+        if checkedKing != nil && frameTimer == nil { startTicking() }
 
-        // Optional Best Move Arrow when Analysis assistance mode is enabled
         if let arrow = state.bestMoveArrow {
-            drawSubtleArrow(ctx: ctx, from: arrow.from, to: arrow.to, layout: layout)
+            drawNeonArrow(ctx: ctx, from: arrow.from, to: arrow.to, layout: layout, color: palette.accent2)
         }
 
-        // 4. Real Physical Overhead Pieces (sorted so edge pieces overlap naturally from board center)
+        // 3. Pieces (back rows first so front pieces overlap)
         if !state.blindfoldMode {
-            let boardCenter = CGPoint(x: layout.gridRect.midX, y: layout.gridRect.midY)
-            var entries: [(sq: SquareCoord, piece: ChessPiece, center: CGPoint, lift: CGFloat)] = []
-
+            var entries: [(piece: ChessPiece, center: CGPoint, lift: CGFloat)] = []
             for idx in 0..<64 {
                 guard let piece = pos.squares[idx], let sq = SquareCoord.fromIndex(idx) else { continue }
                 if draggingFrom == sq { continue }
-
-                var center = CGPoint(
-                    x: rectForSquare(sq, layout: layout).midX,
-                    y: rectForSquare(sq, layout: layout).midY
-                )
-                var lift: CGFloat = (state.selectedSquare == sq) ? 0.25 : 0.0
+                let rect = rectForSquare(sq, layout: layout)
+                var center = CGPoint(x: rect.midX, y: rect.midY)
+                var lift: CGFloat = (state.selectedSquare == sq) ? 0.35 : 0.0
 
                 if let aTo = animTo, let aFrom = animFrom, aTo == sq, animProgress < 1.0 {
-                    let fromRect = rectForSquare(aFrom, layout: layout)
-                    let toRect = rectForSquare(aTo, layout: layout)
-                    let t = easeInOutCubic(animProgress)
-                    center.x = fromRect.midX + (toRect.midX - fromRect.midX) * t
-                    center.y = fromRect.midY + (toRect.midY - fromRect.midY) * t
-                    lift = sin(animProgress * .pi) * 1.1
+                    let f = rectForSquare(aFrom, layout: layout)
+                    let t = easeOutBack(animProgress)
+                    center.x = f.midX + (rect.midX - f.midX) * t
+                    center.y = f.midY + (rect.midY - f.midY) * t
+                    lift = sin(min(1, animProgress) * .pi) * 1.1
                 } else if let rTo = animRookTo, let rFrom = animRookFrom, rTo == sq, animProgress < 1.0 {
-                    let fromRect = rectForSquare(rFrom, layout: layout)
-                    let toRect = rectForSquare(rTo, layout: layout)
-                    let t = easeInOutCubic(animProgress)
-                    center.x = fromRect.midX + (toRect.midX - fromRect.midX) * t
-                    center.y = fromRect.midY + (toRect.midY - fromRect.midY) * t
-                    lift = sin(animProgress * .pi) * 0.65
+                    let f = rectForSquare(rFrom, layout: layout)
+                    let t = easeOutBack(animProgress)
+                    center.x = f.midX + (rect.midX - f.midX) * t
+                    center.y = f.midY + (rect.midY - f.midY) * t
+                    lift = sin(min(1, animProgress) * .pi) * 0.7
                 }
-                entries.append((sq, piece, center, lift))
+                entries.append((piece, center, lift))
             }
-
-            // Sort inner-to-outer so taller outer pieces naturally layer over inner ones
-            entries.sort { a, b in
-                let da = hypot(a.center.x - boardCenter.x, a.center.y - boardCenter.y)
-                let db = hypot(b.center.x - boardCenter.x, b.center.y - boardCenter.y)
-                return da < db
+            entries.sort { $0.center.y > $1.center.y }
+            for e in entries {
+                drawPiece(ctx: ctx, piece: e.piece, center: e.center, squareSize: layout.squareSize, lift: e.lift)
             }
-
-            for item in entries {
-                drawPhysicalPiece(
-                    ctx: ctx,
-                    piece: item.piece,
-                    center: item.center,
-                    boardCenter: boardCenter,
-                    squareSize: layout.squareSize,
-                    lift: item.lift,
-                    palette: palette
-                )
-            }
-
             if let dragSq = draggingFrom, let dragPiece = pos.piece(at: dragSq), let dPt = dragPoint {
-                drawPhysicalPiece(
-                    ctx: ctx,
-                    piece: dragPiece,
-                    center: dPt,
-                    boardCenter: boardCenter,
-                    squareSize: layout.squareSize,
-                    lift: 1.25,
-                    palette: palette
-                )
+                drawPiece(ctx: ctx, piece: dragPiece, center: dPt, squareSize: layout.squareSize, lift: 1.2)
             }
         }
-    }
 
-    // MARK: - Photorealistic Multi-Layer Turned & Carved Staunton Piece Renderer
-
-    private func drawPhysicalPiece(
-        ctx: CGContext,
-        piece: ChessPiece,
-        center: CGPoint,
-        boardCenter: CGPoint,
-        squareSize: CGFloat,
-        lift: CGFloat,
-        palette: EditionPalette
-    ) {
-        let scale = 1.0 + lift * 0.065
-        let baseR = squareSize * 0.39 * scale
-
-        // Radial perspective displacement matching an overhead 50mm studio camera
-        let dx = center.x - boardCenter.x
-        let dy = center.y - boardCenter.y
-        let parallaxStrength: CGFloat = 0.062 + lift * 0.015
-        let pOffset = CGPoint(x: dx * parallaxStrength, y: dy * parallaxStrength)
-
-        let spec = piece.color == .white ? palette.whitePiece : palette.blackPiece
-
-        // Layer 0: Diffused studio softbox cast shadow + tight contact AO
-        let shadowShift = CGSize(width: 3.0 + lift * 8.0, height: -4.5 - lift * 11.0)
-        let aoRadius = baseR * 1.04
-        ctx.saveGState()
-        let aoGrad = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [
-                NSColor.black.withAlphaComponent(0.38 - lift * 0.12).cgColor,
-                NSColor.black.withAlphaComponent(0.14).cgColor,
-                NSColor.black.withAlphaComponent(0.0).cgColor
-            ] as CFArray,
-            locations: [0.0, 0.72, 1.0]
-        )!
-        let shadowCenter = CGPoint(x: center.x + shadowShift.width, y: center.y + shadowShift.height)
-        ctx.drawRadialGradient(
-            aoGrad,
-            startCenter: shadowCenter,
-            startRadius: baseR * 0.25,
-            endCenter: shadowCenter,
-            endRadius: aoRadius * (1.16 + lift * 0.14),
-            options: []
-        )
-        ctx.restoreGState()
-
-        // Helper to compute radially displaced center at normalized height z (0..1)
-        func centerAt(_ z: CGFloat) -> CGPoint {
-            CGPoint(x: center.x + pOffset.x * z, y: center.y + pOffset.y * z)
-        }
-
-        // Helper for realistic turned studio shading per disc layer
-        func drawTurnedDisc(z: CGFloat, radius: CGFloat, lightBias: CGFloat = 0.0, isCoveShadow: Bool = false) {
-            let c = centerAt(z)
-            let rect = CGRect(x: c.x - radius, y: c.y - radius, width: radius * 2, height: radius * 2)
-
-            let topCol = isCoveShadow ? spec.coveDark : spec.highlight
-            let midCol = isCoveShadow ? spec.midTone : spec.body
-            let rimCol = isCoveShadow ? spec.coveDark : spec.shadowRim
-
-            let grad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [topCol, midCol, rimCol] as CFArray,
-                locations: [0.0, 0.58 + lightBias, 1.0]
-            )!
-
-            ctx.saveGState()
-            ctx.addEllipse(in: rect)
-            ctx.clip()
-            // Softbox key light comes from upper-left (-0.38, +0.38)
-            let lightOrigin = CGPoint(x: c.x - radius * 0.34, y: c.y + radius * 0.34)
-            ctx.drawLinearGradient(
-                grad,
-                start: lightOrigin,
-                end: CGPoint(x: c.x + radius * 0.92, y: c.y - radius * 0.92),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-
-            // Crisp turned lathe rim catchlight on upper-left arc
-            if !isCoveShadow {
-                ctx.setStrokeColor(spec.catchlight)
-                ctx.setLineWidth(max(0.8, radius * 0.07))
-                ctx.addArc(center: c, radius: radius - 0.6, startAngle: .pi * 0.45, endAngle: .pi * 1.18, clockwise: false)
-                ctx.strokePath()
-            }
-            ctx.restoreGState()
-        }
-
-        // Shared Staunton stepped base + waist cove + lower collar across all pieces
-        let sizeFactor: CGFloat
-        switch piece.kind {
-        case .pawn: sizeFactor = 0.80
-        case .knight, .bishop: sizeFactor = 0.92
-        case .rook: sizeFactor = 0.90
-        case .queen: sizeFactor = 0.98
-        case .king: sizeFactor = 1.02
-        }
-
-        let r0 = baseR * sizeFactor
-        drawTurnedDisc(z: 0.00, radius: r0)
-        drawTurnedDisc(z: 0.14, radius: r0 * 0.92, isCoveShadow: true)
-        drawTurnedDisc(z: 0.28, radius: r0 * 0.78)
-        drawTurnedDisc(z: 0.44, radius: r0 * 0.56, isCoveShadow: true)
-        drawTurnedDisc(z: 0.58, radius: r0 * 0.64)
-
-        // Piece-specific authentic overhead geometry
-        switch piece.kind {
-        case .pawn:
-            drawTurnedDisc(z: 0.78, radius: r0 * 0.48, lightBias: 0.08)
-            drawSphereHead(ctx: ctx, center: centerAt(0.92), radius: r0 * 0.42, spec: spec)
-
-        case .rook:
-            let turretR = r0 * 0.67
-            let turretCenter = centerAt(0.84)
-            // Flared turret body
-            drawTurnedDisc(z: 0.84, radius: turretR)
-
-            // Recessed dark inner turret well
-            let wellR = turretR * 0.58
-            let wellRect = CGRect(x: turretCenter.x - wellR, y: turretCenter.y - wellR, width: wellR * 2, height: wellR * 2)
-            ctx.saveGState()
-            let wellGrad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [spec.coveDark, spec.shadowRim] as CFArray,
-                locations: [0.0, 1.0]
-            )!
-            ctx.addEllipse(in: wellRect)
-            ctx.clip()
-            ctx.drawRadialGradient(wellGrad, startCenter: turretCenter, startRadius: 1, endCenter: turretCenter, endRadius: wellR, options: [])
-            ctx.restoreGState()
-
-            // 6 carved crenelations (battlements) around the rim
-            for i in 0..<6 {
-                let a0 = CGFloat(i) * (.pi / 3.0) + 0.14
-                let a1 = a0 + (.pi / 3.0) - 0.28
-                let path = CGMutablePath()
-                path.addArc(center: turretCenter, radius: turretR * 0.99, startAngle: a0, endAngle: a1, clockwise: false)
-                path.addArc(center: turretCenter, radius: wellR * 1.03, startAngle: a1, endAngle: a0, clockwise: true)
-                path.closeSubpath()
-
-                ctx.saveGState()
-                ctx.addPath(path)
-                ctx.clip()
-                let mGrad = CGGradient(
-                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: [spec.highlight, spec.body, spec.shadowRim] as CFArray,
-                    locations: [0.0, 0.55, 1.0]
-                )!
-                ctx.drawLinearGradient(
-                    mGrad,
-                    start: CGPoint(x: turretCenter.x - turretR, y: turretCenter.y + turretR),
-                    end: CGPoint(x: turretCenter.x + turretR, y: turretCenter.y - turretR),
-                    options: []
-                )
-                ctx.restoreGState()
-
-                ctx.saveGState()
-                ctx.setStrokeColor(spec.catchlight)
-                ctx.setLineWidth(0.8)
-                ctx.addPath(path)
-                ctx.strokePath()
-                ctx.restoreGState()
-            }
-
-        case .knight:
-            drawCarvedOverheadKnight(
-                ctx: ctx,
-                center: centerAt(0.86),
-                radius: r0 * 0.68,
-                facingUp: (piece.color == state.orientation),
-                spec: spec
-            )
-
-        case .bishop:
-            let headC = centerAt(0.88)
-            let headR = r0 * 0.50
-            drawSphereHead(ctx: ctx, center: headC, radius: headR, spec: spec)
-
-            // Carved diagonal miter cleft across the bishop's dome
-            ctx.saveGState()
-            ctx.translateBy(x: headC.x, y: headC.y)
-            ctx.rotate(by: -.pi * 0.26)
-            let cleftRect = CGRect(x: -headR * 0.72, y: -headR * 0.11, width: headR * 1.44, height: headR * 0.22)
-            let cleftPath = CGPath(roundedRect: cleftRect, cornerWidth: headR * 0.1, cornerHeight: headR * 0.1, transform: nil)
-            ctx.setFillColor(spec.coveDark)
-            ctx.addPath(cleftPath)
-            ctx.fillPath()
-            ctx.restoreGState()
-
-            // Top finial pip
-            drawSphereHead(ctx: ctx, center: centerAt(1.04), radius: r0 * 0.15, spec: spec)
-
-        case .queen:
-            let crownC = centerAt(0.84)
-            let crownR = r0 * 0.72
-            // 9-point scalloped coronet outer ring
-            let coronet = CGMutablePath()
-            let scallops = 9
-            for i in 0..<scallops {
-                let aMid = CGFloat(i) * (.pi * 2.0 / CGFloat(scallops))
-                let aNext = CGFloat(i + 1) * (.pi * 2.0 / CGFloat(scallops))
-                let aValley = (aMid + aNext) * 0.5
-                let pPeak = CGPoint(x: crownC.x + cos(aMid) * crownR, y: crownC.y + sin(aMid) * crownR)
-                let pValley = CGPoint(x: crownC.x + cos(aValley) * crownR * 0.80, y: crownC.y + sin(aValley) * crownR * 0.80)
-                if i == 0 { coronet.move(to: pPeak) } else { coronet.addLine(to: pPeak) }
-                coronet.addLine(to: pValley)
-            }
-            coronet.closeSubpath()
-
-            ctx.saveGState()
-            ctx.addPath(coronet)
-            ctx.clip()
-            let qGrad = CGGradient(
-                colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: [spec.highlight, spec.body, spec.shadowRim] as CFArray,
-                locations: [0.0, 0.55, 1.0]
-            )!
-            ctx.drawLinearGradient(
-                qGrad,
-                start: CGPoint(x: crownC.x - crownR, y: crownC.y + crownR),
-                end: CGPoint(x: crownC.x + crownR, y: crownC.y - crownR),
-                options: []
-            )
-            ctx.restoreGState()
-
-            ctx.saveGState()
-            ctx.setStrokeColor(spec.catchlight)
-            ctx.setLineWidth(0.9)
-            ctx.addPath(coronet)
-            ctx.strokePath()
-            ctx.restoreGState()
-
-            // Inner recessed dome + central pearl finial
-            drawTurnedDisc(z: 0.90, radius: crownR * 0.64, isCoveShadow: true)
-            drawSphereHead(ctx: ctx, center: centerAt(1.00), radius: crownR * 0.44, spec: spec)
-            drawSphereHead(ctx: ctx, center: centerAt(1.12), radius: crownR * 0.18, spec: spec)
-
-        case .king:
-            drawTurnedDisc(z: 0.78, radius: r0 * 0.71)
-            drawTurnedDisc(z: 0.92, radius: r0 * 0.58, isCoveShadow: true)
-            drawTurnedDisc(z: 0.98, radius: r0 * 0.50)
-
-            // Sculpted top-down 3D Cross Finial
-            let crossC = centerAt(1.10)
-            let armLen = r0 * 0.44
-            let armThick = r0 * 0.16
-
-            let vBar = CGRect(x: crossC.x - armThick * 0.5, y: crossC.y - armLen * 0.5, width: armThick, height: armLen)
-            let hBar = CGRect(x: crossC.x - armLen * 0.5, y: crossC.y - armThick * 0.5, width: armLen, height: armThick)
-
-            ctx.saveGState()
-            ctx.setShadow(offset: CGSize(width: 1.5, height: -2.0), blur: 3, color: NSColor.black.withAlphaComponent(0.35).cgColor)
-            ctx.setFillColor(spec.highlight)
-            ctx.fill(vBar)
-            ctx.fill(hBar)
-            ctx.restoreGState()
-
-            ctx.setStrokeColor(spec.catchlight)
-            ctx.setLineWidth(0.8)
-            ctx.stroke(vBar)
-            ctx.stroke(hBar)
-        }
-    }
-
-    private func drawSphereHead(ctx: CGContext, center: CGPoint, radius: CGFloat, spec: PieceMaterialSpec) {
-        let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
-        ctx.saveGState()
-        ctx.addEllipse(in: rect)
-        ctx.clip()
-
-        let grad = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [spec.specularDot, spec.highlight, spec.body, spec.shadowRim] as CFArray,
-            locations: [0.0, 0.25, 0.72, 1.0]
-        )!
-        let highlightCenter = CGPoint(x: center.x - radius * 0.30, y: center.y + radius * 0.30)
-        ctx.drawRadialGradient(
-            grad,
-            startCenter: highlightCenter,
-            startRadius: radius * 0.04,
-            endCenter: center,
-            endRadius: radius * 1.1,
-            options: [.drawsAfterEndLocation]
-        )
+        // 4. Particles
+        drawParticles(ctx: ctx)
         ctx.restoreGState()
     }
 
-    private func drawCarvedOverheadKnight(
-        ctx: CGContext,
-        center: CGPoint,
-        radius: CGFloat,
-        facingUp: Bool,
-        spec: PieceMaterialSpec
-    ) {
+    // MARK: - Pieces
+
+    private func drawPiece(ctx: CGContext, piece: ChessPiece, center: CGPoint, squareSize: CGFloat, lift: CGFloat) {
+        let sprites = PieceSprites.shared
+        guard let img = sprites.image(for: piece, set: state.pieceSet) else {
+            drawFallbackPiece(ctx: ctx, piece: piece, center: center, squareSize: squareSize)
+            return
+        }
+        let meta = sprites.meta
+        // One world unit (= one board square in Blender) maps to ~one square on screen.
+        let unit = squareSize * 0.94
+        let h = meta.unitsPerImageHeight * unit
+        let w = h * meta.aspect
+        let liftPx = lift * squareSize * 0.32
+
+        if lift > 0.01 {
+            // Extra floating shadow when the piece is lifted.
+            ctx.saveGState()
+            let sr = squareSize * 0.36
+            let grad = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [
+                NSColor.black.withAlphaComponent(0.35 - min(0.2, lift * 0.12)).cgColor,
+                NSColor.black.withAlphaComponent(0).cgColor,
+            ] as CFArray, locations: [0, 1])!
+            let sc = CGPoint(x: center.x + liftPx * 0.25, y: center.y - squareSize * 0.08)
+            ctx.drawRadialGradient(grad, startCenter: sc, startRadius: 0, endCenter: sc, endRadius: sr * (1 + lift * 0.25), options: [])
+            ctx.restoreGState()
+        }
+
+        // Sprite anchor (base centre) sits slightly below the square centre for a grounded look.
+        let baseY = center.y - squareSize * 0.04 + liftPx
+        let rect = CGRect(
+            x: center.x - meta.anchorX * w,
+            y: baseY - (1 - meta.anchorY) * h,
+            width: w, height: h
+        )
         ctx.saveGState()
-        ctx.translateBy(x: center.x, y: center.y)
-        if !facingUp { ctx.rotate(by: .pi) }
-
-        // Top-down sculpted equine profile: broad mane base at bottom (-Y), tapered muzzle forward (+Y), ears flanking
-        let horse = CGMutablePath()
-        horse.move(to: CGPoint(x: 0, y: -radius * 0.88)) // Back of mane
-        horse.addCurve(
-            to: CGPoint(x: -radius * 0.62, y: -radius * 0.15),
-            control1: CGPoint(x: -radius * 0.56, y: -radius * 0.84),
-            control2: CGPoint(x: -radius * 0.72, y: -radius * 0.50)
-        )
-        // Left ear
-        horse.addLine(to: CGPoint(x: -radius * 0.54, y: radius * 0.26))
-        horse.addLine(to: CGPoint(x: -radius * 0.34, y: radius * 0.18))
-        // Cheek & muzzle
-        horse.addCurve(
-            to: CGPoint(x: -radius * 0.22, y: radius * 0.92),
-            control1: CGPoint(x: -radius * 0.44, y: radius * 0.52),
-            control2: CGPoint(x: -radius * 0.34, y: radius * 0.82)
-        )
-        horse.addQuadCurve(
-            to: CGPoint(x: radius * 0.22, y: radius * 0.92),
-            control: CGPoint(x: 0, y: radius * 1.04)
-        )
-        // Right cheek & ear
-        horse.addCurve(
-            to: CGPoint(x: radius * 0.34, y: radius * 0.18),
-            control1: CGPoint(x: radius * 0.34, y: radius * 0.82),
-            control2: CGPoint(x: radius * 0.44, y: radius * 0.52)
-        )
-        horse.addLine(to: CGPoint(x: radius * 0.54, y: radius * 0.26))
-        horse.addLine(to: CGPoint(x: radius * 0.62, y: -radius * 0.15))
-        horse.addCurve(
-            to: CGPoint(x: 0, y: -radius * 0.88),
-            control1: CGPoint(x: radius * 0.72, y: -radius * 0.50),
-            control2: CGPoint(x: radius * 0.56, y: -radius * 0.84)
-        )
-        horse.closeSubpath()
-
-        ctx.saveGState()
-        ctx.setShadow(offset: CGSize(width: 2, height: -3), blur: 5, color: NSColor.black.withAlphaComponent(0.35).cgColor)
-        ctx.addPath(horse)
-        ctx.clip()
-        let grad = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [spec.highlight, spec.body, spec.shadowRim] as CFArray,
-            locations: [0.0, 0.55, 1.0]
-        )!
-        ctx.drawLinearGradient(
-            grad,
-            start: CGPoint(x: -radius * 0.8, y: radius * 0.8),
-            end: CGPoint(x: radius * 0.8, y: -radius * 0.8),
-            options: []
-        )
-        ctx.restoreGState()
-
-        // Carved central mane ridge & forehead highlight
-        ctx.setStrokeColor(spec.catchlight)
-        ctx.setLineWidth(max(1.2, radius * 0.12))
-        ctx.setLineCap(.round)
-        ctx.move(to: CGPoint(x: 0, y: -radius * 0.76))
-        ctx.addLine(to: CGPoint(x: 0, y: radius * 0.38))
-        ctx.strokePath()
-
-        ctx.setStrokeColor(spec.coveDark)
-        ctx.setLineWidth(0.9)
-        ctx.addPath(horse)
-        ctx.strokePath()
-
+        ctx.interpolationQuality = .high
+        ctx.draw(img, in: rect)
         ctx.restoreGState()
     }
 
-    private func drawCoordinates(ctx: CGContext, layout: BoardLayout, palette: EditionPalette) {
-        let files = ["a", "b", "c", "d", "e", "f", "g", "h"]
-        let font = NSFont.monospacedSystemFont(ofSize: max(9, layout.squareSize * 0.17), weight: .medium)
+    private func drawFallbackPiece(ctx: CGContext, piece: ChessPiece, center: CGPoint, squareSize: CGFloat) {
+        let glyphs: [PieceKind: String] = [.king: "♚", .queen: "♛", .rook: "♜", .bishop: "♝", .knight: "♞", .pawn: "♟"]
+        let color = piece.color == .white ? NSColor.white : NSColor(calibratedRed: 0.42, green: 0.06, blue: 0.78, alpha: 1)
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.5)
+        shadow.shadowBlurRadius = 4
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: NSColor(cgColor: palette.coordColor) ?? NSColor.secondaryLabelColor
+            .font: NSFont.systemFont(ofSize: squareSize * 0.78),
+            .foregroundColor: color,
+            .shadow: shadow,
         ]
+        let str = NSAttributedString(string: glyphs[piece.kind] ?? "?", attributes: attrs)
+        let sz = str.size()
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        str.draw(at: CGPoint(x: center.x - sz.width / 2, y: center.y - sz.height / 2))
+        NSGraphicsContext.restoreGraphicsState()
+    }
 
-        let margin = (layout.gridRect.minY - layout.frameRect.minY) * 0.5
-        for i in 0..<8 {
-            let fIdx = state.orientation == .white ? i : 7 - i
-            let rIdx = state.orientation == .white ? i : 7 - i
+    // MARK: - Particles
 
-            let fStr = NSAttributedString(string: files[fIdx], attributes: attrs)
-            let fSize = fStr.size()
-            let fx = layout.gridRect.minX + (CGFloat(i) + 0.5) * layout.squareSize - fSize.width * 0.5
-            fStr.draw(at: CGPoint(x: fx, y: layout.frameRect.minY + margin - fSize.height * 0.5))
-
-            let rStr = NSAttributedString(string: "\(rIdx + 1)", attributes: attrs)
-            let rSize = rStr.size()
-            let ry = layout.gridRect.minY + (CGFloat(i) + 0.5) * layout.squareSize - rSize.height * 0.5
-            rStr.draw(at: CGPoint(x: layout.frameRect.minX + margin - rSize.width * 0.5, y: ry))
+    private func drawParticles(ctx: CGContext) {
+        for p in particles {
+            let a = max(0, min(1, p.life / p.maxLife))
+            ctx.saveGState()
+            if p.isRing {
+                let k = 1 - a
+                let r = p.size * (0.35 + k * 0.45)
+                ctx.setStrokeColor(p.color.copy(alpha: a * 0.9) ?? p.color)
+                ctx.setLineWidth(3 * a + 1)
+                ctx.setShadow(offset: .zero, blur: 10, color: p.color)
+                ctx.strokeEllipse(in: CGRect(x: p.pos.x - r, y: p.pos.y - r, width: r * 2, height: r * 2))
+            } else {
+                ctx.translateBy(x: p.pos.x, y: p.pos.y)
+                ctx.rotate(by: p.spin)
+                ctx.setShadow(offset: .zero, blur: p.size, color: p.color)
+                ctx.setFillColor(p.color.copy(alpha: a) ?? p.color)
+                ctx.addPath(sparklePath(size: p.size * (0.6 + 0.4 * a)))
+                ctx.fillPath()
+            }
+            ctx.restoreGState()
         }
     }
 
-    private func drawSubtleArrow(ctx: CGContext, from: SquareCoord, to: SquareCoord, layout: BoardLayout) {
+    private func sparklePath(size: CGFloat) -> CGPath {
+        let p = CGMutablePath()
+        let r = size, k = size * 0.18
+        p.move(to: CGPoint(x: 0, y: r))
+        p.addQuadCurve(to: CGPoint(x: r, y: 0), control: CGPoint(x: k, y: k))
+        p.addQuadCurve(to: CGPoint(x: 0, y: -r), control: CGPoint(x: k, y: -k))
+        p.addQuadCurve(to: CGPoint(x: -r, y: 0), control: CGPoint(x: -k, y: -k))
+        p.addQuadCurve(to: CGPoint(x: 0, y: r), control: CGPoint(x: -k, y: k))
+        return p
+    }
+
+    // MARK: - Arrows & coordinates
+
+    private func drawNeonArrow(ctx: CGContext, from: SquareCoord, to: SquareCoord, layout: BoardLayout, color: CGColor) {
         let fRect = rectForSquare(from, layout: layout)
         let tRect = rectForSquare(to, layout: layout)
         let start = CGPoint(x: fRect.midX, y: fRect.midY)
         let end = CGPoint(x: tRect.midX, y: tRect.midY)
         let angle = atan2(end.y - start.y, end.x - start.x)
-        let headLen = layout.squareSize * 0.24
+        let headLen = layout.squareSize * 0.3
         let shaftEnd = CGPoint(x: end.x - cos(angle) * headLen * 0.65, y: end.y - sin(angle) * headLen * 0.65)
 
         ctx.saveGState()
-        let color = NSColor(calibratedRed: 0.16, green: 0.52, blue: 0.36, alpha: 0.72).cgColor
-        ctx.setStrokeColor(color)
-        ctx.setFillColor(color)
-        ctx.setLineWidth(layout.squareSize * 0.11)
+        ctx.setShadow(offset: .zero, blur: 12, color: color)
+        ctx.setStrokeColor(color.copy(alpha: 0.85) ?? color)
+        ctx.setFillColor(color.copy(alpha: 0.85) ?? color)
+        ctx.setLineWidth(layout.squareSize * 0.12)
         ctx.setLineCap(.round)
         ctx.move(to: start)
         ctx.addLine(to: shaftEnd)
         ctx.strokePath()
-
         let p1 = CGPoint(x: end.x - headLen * cos(angle - .pi / 6), y: end.y - headLen * sin(angle - .pi / 6))
         let p2 = CGPoint(x: end.x - headLen * cos(angle + .pi / 6), y: end.y - headLen * sin(angle + .pi / 6))
         ctx.move(to: end)
@@ -737,229 +536,190 @@ public final class PhysicalBoardView: NSView {
         ctx.restoreGState()
     }
 
-    private func renderStaticBoardImage(layout: BoardLayout, palette: EditionPalette, scale: CGFloat) -> CGImage? {
+    private func drawCoordinates(ctx: CGContext, layout: BoardLayout, palette: BoardPalette) {
+        let files = ["a", "b", "c", "d", "e", "f", "g", "h"]
+        let font = NSFont.monospacedSystemFont(ofSize: max(9, layout.squareSize * 0.15), weight: .bold)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor(cgColor: palette.coordColor) ?? NSColor.white,
+        ]
+        let margin = (layout.gridRect.minY - layout.frameRect.minY) * 0.5
+        for i in 0..<8 {
+            let fIdx = state.orientation == .white ? i : 7 - i
+            let rIdx = state.orientation == .white ? i : 7 - i
+            let fStr = NSAttributedString(string: files[fIdx], attributes: attrs)
+            let fSize = fStr.size()
+            let fx = layout.gridRect.minX + (CGFloat(i) + 0.5) * layout.squareSize - fSize.width * 0.5
+            fStr.draw(at: CGPoint(x: fx, y: layout.frameRect.minY + margin - fSize.height * 0.5))
+            let rStr = NSAttributedString(string: "\(rIdx + 1)", attributes: attrs)
+            let rSize = rStr.size()
+            let ry = layout.gridRect.minY + (CGFloat(i) + 0.5) * layout.squareSize - rSize.height * 0.5
+            rStr.draw(at: CGPoint(x: layout.frameRect.minX + margin - rSize.width * 0.5, y: ry))
+        }
+    }
+
+    // MARK: - Static board
+
+    private func renderStaticBoardImage(layout: BoardLayout, palette: BoardPalette, scale: CGFloat) -> CGImage? {
         let pxW = max(1, Int(bounds.width * scale))
         let pxH = max(1, Int(bounds.height * scale))
-        guard let bCtx = CGContext(
-            data: nil,
-            width: pxW,
-            height: pxH,
-            bitsPerComponent: 8,
-            bytesPerRow: pxW * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
+        guard let b = CGContext(data: nil, width: pxW, height: pxH, bitsPerComponent: 8, bytesPerRow: pxW * 4,
+                                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        else { return nil }
+        b.scaleBy(x: scale, y: scale)
+        let space = CGColorSpaceCreateDeviceRGB()
 
-        bCtx.scaleBy(x: scale, y: scale)
-        bCtx.setFillColor(palette.tableColor)
-        bCtx.fill(bounds)
+        // Neon under-glow
+        b.saveGState()
+        b.setShadow(offset: CGSize(width: 0, height: -14), blur: 44, color: palette.glow)
+        let frame = CGPath(roundedRect: layout.frameRect, cornerWidth: layout.squareSize * 0.32, cornerHeight: layout.squareSize * 0.32, transform: nil)
+        b.addPath(frame)
+        b.setFillColor(palette.frameDark)
+        b.fillPath()
+        b.restoreGState()
 
-        bCtx.saveGState()
-        bCtx.setShadow(
-            offset: CGSize(width: 4, height: -10),
-            blur: 28,
-            color: NSColor.black.withAlphaComponent(0.18).cgColor
-        )
-        bCtx.setFillColor(palette.frameOuter)
-        bCtx.fill(layout.frameRect)
-        bCtx.restoreGState()
+        // Chrome bezel gradient
+        b.saveGState()
+        b.addPath(frame)
+        b.clip()
+        let bezel = CGGradient(colorsSpace: space, colors: palette.bezel as CFArray, locations: nil)!
+        b.drawLinearGradient(bezel, start: CGPoint(x: layout.frameRect.minX, y: layout.frameRect.maxY),
+                             end: CGPoint(x: layout.frameRect.maxX, y: layout.frameRect.minY), options: [])
+        b.restoreGState()
+        b.saveGState()
+        b.addPath(frame)
+        b.setStrokeColor(NSColor.white.withAlphaComponent(0.7).cgColor)
+        b.setLineWidth(1.5)
+        b.strokePath()
+        b.restoreGState()
 
-        bCtx.setStrokeColor(palette.frameBevel)
-        bCtx.setLineWidth(1.5)
-        bCtx.stroke(layout.frameRect.insetBy(dx: 0.75, dy: 0.75))
-
-        let innerLip = layout.gridRect.insetBy(dx: -3.5, dy: -3.5)
-        bCtx.setStrokeColor(palette.inlayColor)
-        bCtx.setLineWidth(1.2)
-        bCtx.stroke(innerLip)
+        // Inner well
+        b.setFillColor(palette.frameDark)
+        b.fill(layout.gridRect.insetBy(dx: -2.5, dy: -2.5))
 
         for rank in 0..<8 {
             for file in 0..<8 {
                 guard let sq = SquareCoord(file: file, rank: rank) else { continue }
                 let rect = rectForSquare(sq, layout: layout)
-                bCtx.setFillColor(sq.isLight ? palette.lightSquare : palette.darkSquare)
-                bCtx.fill(rect)
-
-                if let grain = state.boardEdition == .heritage || state.boardEdition == .vintage ? Self.woodGrainImage : Self.stoneGrainImage {
-                    bCtx.saveGState()
-                    bCtx.clip(to: rect)
-                    bCtx.setAlpha(state.boardEdition == .studio ? 0.035 : 0.11)
-                    bCtx.draw(grain, in: rect)
-                    bCtx.restoreGState()
-                }
+                let base = sq.isLight ? palette.lightSquare : palette.darkSquare
+                b.setFillColor(base)
+                b.fill(rect)
+                // Glossy candy sheen on every square
+                b.saveGState()
+                b.clip(to: rect)
+                let sheen = CGGradient(colorsSpace: space, colors: [
+                    NSColor.white.withAlphaComponent(palette.sheen).cgColor,
+                    NSColor.white.withAlphaComponent(0).cgColor,
+                ] as CFArray, locations: [0, 1])!
+                b.drawLinearGradient(sheen, start: CGPoint(x: rect.minX, y: rect.maxY), end: CGPoint(x: rect.minX, y: rect.midY), options: [])
+                b.restoreGState()
             }
+        }
+
+        // Neon grid lines (cyber themes)
+        if let gridCol = palette.gridLine {
+            b.saveGState()
+            b.setShadow(offset: .zero, blur: 6, color: gridCol)
+            b.setStrokeColor(gridCol)
+            b.setLineWidth(1)
+            for i in 0...8 {
+                let x = layout.gridRect.minX + CGFloat(i) * layout.squareSize
+                let y = layout.gridRect.minY + CGFloat(i) * layout.squareSize
+                b.move(to: CGPoint(x: x, y: layout.gridRect.minY)); b.addLine(to: CGPoint(x: x, y: layout.gridRect.maxY))
+                b.move(to: CGPoint(x: layout.gridRect.minX, y: y)); b.addLine(to: CGPoint(x: layout.gridRect.maxX, y: y))
+            }
+            b.strokePath()
+            b.restoreGState()
         }
 
         if state.showCoordinates {
             NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = NSGraphicsContext(cgContext: bCtx, flipped: false)
-            drawCoordinates(ctx: bCtx, layout: layout, palette: palette)
+            NSGraphicsContext.current = NSGraphicsContext(cgContext: b, flipped: false)
+            drawCoordinates(ctx: b, layout: layout, palette: palette)
             NSGraphicsContext.restoreGraphicsState()
         }
-
-        return bCtx.makeImage()
+        return b.makeImage()
     }
 
-    private func easeInOutCubic(_ t: CGFloat) -> CGFloat {
-        t < 0.5 ? 4 * t * t * t : 1 - pow(-2 * t + 2, 3) / 2
-    }
-
-    private static func createGrainCGImage(size: Int, lines: Bool) -> CGImage? {
-        guard let ctx = CGContext(
-            data: nil,
-            width: size,
-            height: size,
-            bitsPerComponent: 8,
-            bytesPerRow: size * 4,
-            space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-        ) else { return nil }
-
-        var seed: UInt64 = lines ? 12345 : 67890
-        func nextRand() -> CGFloat {
-            seed = (seed &* 6364136223846793005 &+ 1)
-            return CGFloat((seed >> 33) & 0xFFFF) / 65535.0
-        }
-
-        if lines {
-            for _ in 0..<180 {
-                let y = nextRand() * CGFloat(size)
-                ctx.setStrokeColor(NSColor.black.withAlphaComponent(0.18 + nextRand() * 0.2).cgColor)
-                ctx.setLineWidth(0.7 + nextRand() * 1.4)
-                ctx.move(to: CGPoint(x: 0, y: y))
-                ctx.addCurve(
-                    to: CGPoint(x: CGFloat(size), y: y + (nextRand() - 0.5) * 10),
-                    control1: CGPoint(x: CGFloat(size) * 0.33, y: y + (nextRand() - 0.5) * 14),
-                    control2: CGPoint(x: CGFloat(size) * 0.66, y: y + (nextRand() - 0.5) * 14)
-                )
-                ctx.strokePath()
-            }
-        } else {
-            for _ in 0..<2200 {
-                let x = nextRand() * CGFloat(size)
-                let y = nextRand() * CGFloat(size)
-                let a = 0.08 + nextRand() * 0.22
-                ctx.setFillColor(nextRand() > 0.5 ? NSColor.black.withAlphaComponent(a).cgColor : NSColor.white.withAlphaComponent(a).cgColor)
-                ctx.fill(CGRect(x: x, y: y, width: 1.5, height: 1.5))
-            }
-        }
-        return ctx.makeImage()
+    private func easeOutBack(_ t: CGFloat) -> CGFloat {
+        let c1: CGFloat = 1.4, c3 = c1 + 1
+        let x = t - 1
+        return 1 + c3 * x * x * x + c1 * x * x
     }
 }
 
-// MARK: - Physical Material & Board Edition Palettes
+// MARK: - Themes
 
-private struct PieceMaterialSpec {
-    let specularDot: CGColor
-    let highlight: CGColor
-    let body: CGColor
-    let midTone: CGColor
-    let coveDark: CGColor
-    let shadowRim: CGColor
-    let catchlight: CGColor
+private func rgb(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1) -> CGColor {
+    NSColor(calibratedRed: r, green: g, blue: b, alpha: a).cgColor
 }
 
-private struct EditionPalette {
-    let tableColor: CGColor
-    let frameOuter: CGColor
-    let frameBevel: CGColor
-    let inlayColor: CGColor
+private struct BoardPalette {
     let lightSquare: CGColor
     let darkSquare: CGColor
+    let sheen: CGFloat
+    let gridLine: CGColor?
+    let frameDark: CGColor
+    let bezel: [CGColor]
+    let glow: CGColor
     let coordColor: CGColor
     let lastMoveTint: CGColor
     let selectedTint: CGColor
+    let hoverTint: CGColor
     let legalInk: CGColor
-    let whitePiece: PieceMaterialSpec
-    let blackPiece: PieceMaterialSpec
+    let accent: CGColor
+    let accent2: CGColor
 
-    static func forEdition(_ edition: BoardEdition) -> EditionPalette {
-        let alabasterWhite = PieceMaterialSpec(
-            specularDot: NSColor(calibratedRed: 1.00, green: 1.00, blue: 0.99, alpha: 1).cgColor,
-            highlight: NSColor(calibratedRed: 0.98, green: 0.96, blue: 0.92, alpha: 1).cgColor,
-            body: NSColor(calibratedRed: 0.89, green: 0.85, blue: 0.76, alpha: 1).cgColor,
-            midTone: NSColor(calibratedRed: 0.82, green: 0.76, blue: 0.64, alpha: 1).cgColor,
-            coveDark: NSColor(calibratedRed: 0.65, green: 0.56, blue: 0.41, alpha: 1).cgColor,
-            shadowRim: NSColor(calibratedRed: 0.53, green: 0.45, blue: 0.33, alpha: 1).cgColor,
-            catchlight: NSColor(calibratedWhite: 1.0, alpha: 0.78).cgColor
-        )
+    static let chromeBezel = [rgb(1, 1, 1), rgb(0.72, 0.76, 0.92), rgb(0.35, 0.33, 0.58), rgb(0.95, 0.82, 1), rgb(0.62, 0.66, 0.86)]
 
-        let obsidianBlack = PieceMaterialSpec(
-            specularDot: NSColor(calibratedRed: 0.56, green: 0.53, blue: 0.49, alpha: 1).cgColor,
-            highlight: NSColor(calibratedRed: 0.34, green: 0.31, blue: 0.28, alpha: 1).cgColor,
-            body: NSColor(calibratedRed: 0.14, green: 0.13, blue: 0.12, alpha: 1).cgColor,
-            midTone: NSColor(calibratedRed: 0.11, green: 0.10, blue: 0.09, alpha: 1).cgColor,
-            coveDark: NSColor(calibratedRed: 0.05, green: 0.05, blue: 0.05, alpha: 1).cgColor,
-            shadowRim: NSColor(calibratedRed: 0.03, green: 0.03, blue: 0.03, alpha: 1).cgColor,
-            catchlight: NSColor(calibratedRed: 0.68, green: 0.64, blue: 0.58, alpha: 0.52).cgColor
-        )
-
+    static func forEdition(_ edition: BoardEdition) -> BoardPalette {
         switch edition {
+        case .cyber:
+            return BoardPalette(
+                lightSquare: rgb(0.20, 0.15, 0.42), darkSquare: rgb(0.08, 0.05, 0.20), sheen: 0.10,
+                gridLine: rgb(0.37, 0.95, 1.0, 0.55), frameDark: rgb(0.04, 0.02, 0.10),
+                bezel: chromeBezel, glow: rgb(0.37, 0.95, 1.0, 0.75), coordColor: rgb(0.20, 0.12, 0.40),
+                lastMoveTint: rgb(1.0, 0.31, 0.85, 0.28), selectedTint: rgb(0.37, 0.95, 1.0, 0.25),
+                hoverTint: rgb(1, 1, 1, 0.07), legalInk: rgb(0.37, 0.95, 1.0, 0.85),
+                accent: rgb(0.37, 0.95, 1.0), accent2: rgb(1.0, 0.31, 0.85)
+            )
+        case .bubblegum:
+            return BoardPalette(
+                lightSquare: rgb(1.0, 0.90, 0.97), darkSquare: rgb(1.0, 0.45, 0.80), sheen: 0.45,
+                gridLine: nil, frameDark: rgb(0.45, 0.10, 0.40),
+                bezel: [rgb(1, 1, 1), rgb(1, 0.78, 0.95), rgb(0.85, 0.35, 0.75), rgb(1, 0.9, 1), rgb(0.95, 0.6, 0.9)],
+                glow: rgb(1.0, 0.31, 0.85, 0.8), coordColor: rgb(0.45, 0.08, 0.38),
+                lastMoveTint: rgb(1.0, 0.95, 0.25, 0.40), selectedTint: rgb(0.37, 0.95, 1.0, 0.40),
+                hoverTint: rgb(1, 1, 1, 0.18), legalInk: rgb(0.55, 0.12, 0.70, 0.7),
+                accent: rgb(0.55, 0.12, 0.80), accent2: rgb(0.2, 0.75, 1.0)
+            )
+        case .ice:
+            return BoardPalette(
+                lightSquare: rgb(0.93, 0.97, 1.0), darkSquare: rgb(0.56, 0.68, 0.88), sheen: 0.55,
+                gridLine: nil, frameDark: rgb(0.20, 0.25, 0.42),
+                bezel: chromeBezel, glow: rgb(0.55, 0.85, 1.0, 0.8), coordColor: rgb(0.16, 0.20, 0.40),
+                lastMoveTint: rgb(0.37, 0.95, 1.0, 0.35), selectedTint: rgb(1.0, 0.31, 0.85, 0.30),
+                hoverTint: rgb(1, 1, 1, 0.2), legalInk: rgb(0.20, 0.30, 0.65, 0.65),
+                accent: rgb(0.10, 0.55, 1.0), accent2: rgb(1.0, 0.31, 0.85)
+            )
+        case .acid:
+            return BoardPalette(
+                lightSquare: rgb(0.82, 1.0, 0.30), darkSquare: rgb(0.33, 0.12, 0.60), sheen: 0.30,
+                gridLine: rgb(0.10, 0.05, 0.2, 0.35), frameDark: rgb(0.12, 0.04, 0.22),
+                bezel: [rgb(0.95, 1, 0.6), rgb(0.78, 1, 0.24), rgb(0.33, 0.12, 0.6), rgb(0.85, 0.6, 1), rgb(0.6, 0.9, 0.3)],
+                glow: rgb(0.78, 1.0, 0.24, 0.75), coordColor: rgb(0.15, 0.05, 0.25),
+                lastMoveTint: rgb(1.0, 0.31, 0.85, 0.40), selectedTint: rgb(0.37, 0.95, 1.0, 0.40),
+                hoverTint: rgb(1, 1, 1, 0.12), legalInk: rgb(1.0, 0.31, 0.85, 0.9),
+                accent: rgb(1.0, 0.31, 0.85), accent2: rgb(0.37, 0.95, 1.0)
+            )
         case .studio:
-            // Faithful to media_1796989145482_f0aa2ab7.jpg
-            return EditionPalette(
-                tableColor: NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1).cgColor,
-                frameOuter: NSColor(calibratedRed: 0.941, green: 0.929, blue: 0.894, alpha: 1).cgColor,
-                frameBevel: NSColor(calibratedRed: 0.835, green: 0.812, blue: 0.757, alpha: 1).cgColor,
-                inlayColor: NSColor(calibratedRed: 0.76, green: 0.74, blue: 0.68, alpha: 1).cgColor,
-                lightSquare: NSColor(calibratedRed: 0.973, green: 0.965, blue: 0.941, alpha: 1).cgColor,
-                darkSquare: NSColor(calibratedRed: 0.086, green: 0.086, blue: 0.082, alpha: 1).cgColor,
-                coordColor: NSColor(calibratedRed: 0.42, green: 0.40, blue: 0.37, alpha: 1).cgColor,
-                lastMoveTint: NSColor(calibratedRed: 0.78, green: 0.66, blue: 0.38, alpha: 0.20).cgColor,
-                selectedTint: NSColor(calibratedRed: 0.78, green: 0.63, blue: 0.30, alpha: 0.30).cgColor,
-                legalInk: NSColor(calibratedRed: 0.55, green: 0.51, blue: 0.44, alpha: 0.42).cgColor,
-                whitePiece: alabasterWhite,
-                blackPiece: obsidianBlack
-            )
-
-        case .heritage:
-            // Classic Walnut & Maple from Reference 1
-            return EditionPalette(
-                tableColor: NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1).cgColor,
-                frameOuter: NSColor(calibratedRed: 0.22, green: 0.16, blue: 0.12, alpha: 1).cgColor,
-                frameBevel: NSColor(calibratedRed: 0.15, green: 0.10, blue: 0.07, alpha: 1).cgColor,
-                inlayColor: NSColor(calibratedRed: 0.68, green: 0.56, blue: 0.34, alpha: 0.75).cgColor,
-                lightSquare: NSColor(calibratedRed: 0.87, green: 0.81, blue: 0.69, alpha: 1).cgColor,
-                darkSquare: NSColor(calibratedRed: 0.27, green: 0.19, blue: 0.14, alpha: 1).cgColor,
-                coordColor: NSColor(calibratedRed: 0.84, green: 0.76, blue: 0.62, alpha: 1).cgColor,
-                lastMoveTint: NSColor(calibratedRed: 0.85, green: 0.70, blue: 0.32, alpha: 0.24).cgColor,
-                selectedTint: NSColor(calibratedRed: 0.85, green: 0.70, blue: 0.32, alpha: 0.36).cgColor,
-                legalInk: NSColor(calibratedRed: 0.82, green: 0.68, blue: 0.34, alpha: 0.48).cgColor,
-                whitePiece: alabasterWhite,
-                blackPiece: obsidianBlack
-            )
-
-        case .vintage:
-            // Artisanal Patina Wood from Reference 2
-            return EditionPalette(
-                tableColor: NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1).cgColor,
-                frameOuter: NSColor(calibratedRed: 0.86, green: 0.83, blue: 0.77, alpha: 1).cgColor,
-                frameBevel: NSColor(calibratedRed: 0.70, green: 0.66, blue: 0.59, alpha: 1).cgColor,
-                inlayColor: NSColor(calibratedRed: 0.32, green: 0.30, blue: 0.27, alpha: 1).cgColor,
-                lightSquare: NSColor(calibratedRed: 0.91, green: 0.88, blue: 0.82, alpha: 1).cgColor,
-                darkSquare: NSColor(calibratedRed: 0.13, green: 0.13, blue: 0.12, alpha: 1).cgColor,
-                coordColor: NSColor(calibratedRed: 0.28, green: 0.26, blue: 0.23, alpha: 1).cgColor,
-                lastMoveTint: NSColor(calibratedRed: 0.75, green: 0.62, blue: 0.36, alpha: 0.22).cgColor,
-                selectedTint: NSColor(calibratedRed: 0.75, green: 0.62, blue: 0.36, alpha: 0.34).cgColor,
-                legalInk: NSColor(calibratedRed: 0.52, green: 0.48, blue: 0.42, alpha: 0.42).cgColor,
-                whitePiece: alabasterWhite,
-                blackPiece: obsidianBlack
-            )
-
-        case .marble:
-            return EditionPalette(
-                tableColor: NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1).cgColor,
-                frameOuter: NSColor(calibratedRed: 0.16, green: 0.17, blue: 0.19, alpha: 1).cgColor,
-                frameBevel: NSColor(calibratedRed: 0.10, green: 0.11, blue: 0.12, alpha: 1).cgColor,
-                inlayColor: NSColor(calibratedRed: 0.74, green: 0.63, blue: 0.36, alpha: 0.8).cgColor,
-                lightSquare: NSColor(calibratedRed: 0.93, green: 0.92, blue: 0.90, alpha: 1).cgColor,
-                darkSquare: NSColor(calibratedRed: 0.18, green: 0.20, blue: 0.22, alpha: 1).cgColor,
-                coordColor: NSColor(calibratedRed: 0.76, green: 0.67, blue: 0.44, alpha: 1).cgColor,
-                lastMoveTint: NSColor(calibratedRed: 0.78, green: 0.66, blue: 0.36, alpha: 0.22).cgColor,
-                selectedTint: NSColor(calibratedRed: 0.78, green: 0.66, blue: 0.36, alpha: 0.34).cgColor,
-                legalInk: NSColor(calibratedRed: 0.78, green: 0.66, blue: 0.36, alpha: 0.46).cgColor,
-                whitePiece: alabasterWhite,
-                blackPiece: obsidianBlack
+            return BoardPalette(
+                lightSquare: rgb(0.973, 0.965, 0.941), darkSquare: rgb(0.10, 0.10, 0.11), sheen: 0.15,
+                gridLine: nil, frameDark: rgb(0.08, 0.08, 0.09),
+                bezel: chromeBezel, glow: rgb(0.79, 0.72, 1.0, 0.6), coordColor: rgb(0.2, 0.2, 0.25),
+                lastMoveTint: rgb(0.78, 0.66, 0.38, 0.30), selectedTint: rgb(0.78, 0.63, 0.30, 0.35),
+                hoverTint: rgb(1, 1, 1, 0.08), legalInk: rgb(0.55, 0.51, 0.44, 0.6),
+                accent: rgb(0.79, 0.72, 1.0), accent2: rgb(1.0, 0.31, 0.85)
             )
         }
     }

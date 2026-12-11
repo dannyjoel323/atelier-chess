@@ -14,7 +14,7 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         let contentView = NSHostingView(rootView: MainStudioView(state: state))
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 920, height: 840),
+            contentRect: NSRect(x: 0, y: 0, width: 1080, height: 880),
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -23,14 +23,16 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
         window.isMovableByWindowBackground = true
-        window.appearance = NSAppearance(named: .aqua)
-        window.backgroundColor = NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1)
+        window.appearance = NSAppearance(named: .darkAqua)
+        window.backgroundColor = NSColor(calibratedRed: 0.05, green: 0.03, blue: 0.13, alpha: 1)
         window.contentView = contentView
         window.center()
         window.makeKeyAndOrderFront(nil)
         self.mainWindow = window
 
         NSApp.activate(ignoringOtherApps: true)
+        MusicPlayer.shared.isEnabled = state.musicEnabled
+        MusicPlayer.shared.setMood(hub: state.screen == .hub)
     }
 
     public func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -43,7 +45,18 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    @objc private func newMatchAction() { ChessAppState.shared.startNewGame() }
+    @objc private func newMatchAction() { ChessAppState.shared.rematch() }
+    @objc private func hubAction() { ChessAppState.shared.goToHub() }
+    @objc private func gauntletAction() {
+        let st = ChessAppState.shared
+        st.startGauntlet(stage: min(st.profile.gauntletCleared, Gauntlet.bosses.count - 1))
+    }
+    @objc private func rushAction() { ChessAppState.shared.startPuzzleRush() }
+    @objc private func selectPieceSet(_ sender: NSMenuItem) {
+        if let raw = sender.representedObject as? String, let set = PieceSet(rawValue: raw), ChessAppState.shared.isUnlocked(set) {
+            ChessAppState.shared.pieceSet = set
+        }
+    }
     @objc private func undoAction() { ChessAppState.shared.undoMove() }
     @objc private func redoAction() { ChessAppState.shared.redoMove() }
     @objc private func flipBoardAction() {
@@ -58,21 +71,25 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func toggleBlindfoldAction() { ChessAppState.shared.blindfoldMode.toggle() }
 
     @objc private func selectEdition(_ sender: NSMenuItem) {
-        if let raw = sender.representedObject as? String, let ed = BoardEdition(rawValue: raw) {
+        if let raw = sender.representedObject as? String, let ed = BoardEdition(rawValue: raw), ChessAppState.shared.isUnlocked(ed) {
             ChessAppState.shared.boardEdition = ed
         }
     }
 
     @objc private func selectPersonality(_ sender: NSMenuItem) {
         if let raw = sender.representedObject as? String, let p = AIPersonalityID(rawValue: raw) {
-            ChessAppState.shared.startNewGame(mode: .vsAI, personality: p)
+            let st = ChessAppState.shared
+            st.startQuickMatch(personality: p, color: st.playerColor, tc: st.timeControl)
         }
     }
 
     @objc private func openTab(_ sender: NSMenuItem) {
         if let raw = sender.representedObject as? String, let tab = InspectorTab(rawValue: raw) {
-            ChessAppState.shared.activeTab = tab
-            ChessAppState.shared.isInspectorOpen = true
+            let st = ChessAppState.shared
+            if st.screen == .hub { st.startTraining(tab: tab) } else {
+                st.activeTab = tab
+                st.isInspectorOpen = true
+            }
         }
     }
 
@@ -112,7 +129,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         // Game Menu
         let gameItem = NSMenuItem()
         let gameMenu = NSMenu(title: "Game")
-        gameMenu.addItem(withTitle: "New Match", action: #selector(newMatchAction), keyEquivalent: "n")
+        gameMenu.addItem(withTitle: "Arcade Hub", action: #selector(hubAction), keyEquivalent: "h")
+        let hubItem = gameMenu.items.last!
+        hubItem.keyEquivalentModifierMask = [.command, .shift]
+        gameMenu.addItem(withTitle: "Rematch / New Match", action: #selector(newMatchAction), keyEquivalent: "n")
+        gameMenu.addItem(withTitle: "Gauntlet", action: #selector(gauntletAction), keyEquivalent: "g")
+        gameMenu.addItem(withTitle: "Puzzle Rush", action: #selector(rushAction), keyEquivalent: "r")
         gameMenu.addItem(.separator())
         gameMenu.addItem(withTitle: "Undo Move", action: #selector(undoAction), keyEquivalent: "z")
         let redoItem = NSMenuItem(title: "Redo Move", action: #selector(redoAction), keyEquivalent: "Z")
@@ -140,6 +162,12 @@ public final class AppDelegate: NSObject, NSApplicationDelegate {
         for (idx, ed) in BoardEdition.allCases.enumerated() {
             let item = NSMenuItem(title: ed.title, action: #selector(selectEdition(_:)), keyEquivalent: "\(idx + 1)")
             item.representedObject = ed.rawValue
+            boardMenu.addItem(item)
+        }
+        boardMenu.addItem(.separator())
+        for set in PieceSet.allCases {
+            let item = NSMenuItem(title: "Pieces: \(set.title)", action: #selector(selectPieceSet(_:)), keyEquivalent: "")
+            item.representedObject = set.rawValue
             boardMenu.addItem(item)
         }
         boardMenu.addItem(.separator())

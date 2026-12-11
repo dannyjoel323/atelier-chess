@@ -22,16 +22,21 @@ cp "$SF_SRC/stockfish-19-lite-single.js" "$RESOURCES/stockfish/stockfish-19-lite
 cp "$SF_SRC/stockfish-19-lite-single.wasm" "$RESOURCES/stockfish/stockfish-19-lite-single.wasm"
 cp "$SF_SRC/COPYING.txt" "$RESOURCES/stockfish/COPYING.txt"
 
+# Blender-rendered Y2K piece sprites (see scripts/blender/render_all.sh) + Artlist arcade music
+cp -R "$ROOT/Assets/Pieces" "$RESOURCES/Pieces"
+cp -R "$ROOT/Assets/Audio" "$RESOURCES/Audio"
+
 # Generate clean gallery AppIcon.icns
 ICONSET="/tmp/AtelierChess.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
 
-swift - << 'SWIFT'
+KING_PNG="$ROOT/Assets/Pieces/chrome/wk.png" swift - << 'SWIFT'
 import AppKit
 
 let sizes = [16, 32, 128, 256, 512, 1024]
 let outDir = "/tmp/AtelierChess.iconset"
+let king = NSImage(contentsOfFile: ProcessInfo.processInfo.environment["KING_PNG"] ?? "")
 
 for px in sizes {
     let rep = NSBitmapImageRep(
@@ -45,24 +50,42 @@ for px in sizes {
     NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
     let ctx = NSGraphicsContext.current!.cgContext
     let s = CGFloat(px)
+    let inset = s * 0.09
+    let tile = CGRect(x: inset, y: inset, width: s - inset * 2, height: s - inset * 2)
 
-    let path = CGPath(roundedRect: CGRect(x: 0, y: 0, width: s, height: s), cornerWidth: s * 0.22, cornerHeight: s * 0.22, transform: nil)
+    let path = CGPath(roundedRect: tile, cornerWidth: tile.width * 0.23, cornerHeight: tile.width * 0.23, transform: nil)
     ctx.addPath(path)
     ctx.clip()
 
-    // 2x2 gallery board icon
-    ctx.setFillColor(NSColor(calibratedRed: 0.957, green: 0.945, blue: 0.910, alpha: 1).cgColor)
-    ctx.fill(CGRect(x: 0, y: 0, width: s, height: s))
-    ctx.setFillColor(NSColor(calibratedRed: 0.086, green: 0.086, blue: 0.082, alpha: 1).cgColor)
-    ctx.fill(CGRect(x: 0, y: 0, width: s * 0.5, height: s * 0.5))
-    ctx.fill(CGRect(x: s * 0.5, y: s * 0.5, width: s * 0.5, height: s * 0.5))
+    // Y2K sky: deep indigo -> magenta, with a cyan/pink checker floor
+    let sky = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [
+        NSColor(calibratedRed: 0.42, green: 0.08, blue: 0.48, alpha: 1).cgColor,
+        NSColor(calibratedRed: 0.05, green: 0.03, blue: 0.13, alpha: 1).cgColor,
+    ] as CFArray, locations: [0, 1])!
+    ctx.drawLinearGradient(sky, start: CGPoint(x: 0, y: tile.minY), end: CGPoint(x: 0, y: tile.maxY), options: [])
+    let cell = tile.width / 6
+    for r in 0..<2 {
+        for c in 0..<6 where (r + c) % 2 == 0 {
+            ctx.setFillColor(NSColor(calibratedRed: 0.37, green: 0.95, blue: 1.0, alpha: 0.55).cgColor)
+            ctx.fill(CGRect(x: tile.minX + CGFloat(c) * cell, y: tile.minY + CGFloat(r) * cell * 0.7, width: cell, height: cell * 0.7))
+        }
+    }
+    // Glow
+    let glow = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: [
+        NSColor(calibratedRed: 1, green: 0.31, blue: 0.85, alpha: 0.8).cgColor,
+        NSColor(calibratedRed: 1, green: 0.31, blue: 0.85, alpha: 0).cgColor,
+    ] as CFArray, locations: [0, 1])!
+    let gc = CGPoint(x: tile.midX, y: tile.midY + tile.height * 0.05)
+    ctx.drawRadialGradient(glow, startCenter: gc, startRadius: 0, endCenter: gc, endRadius: tile.width * 0.48, options: [])
 
-    // Overhead white piece disc in center
-    let r = s * 0.23
-    let c = CGPoint(x: s * 0.5, y: s * 0.5)
-    ctx.setShadow(offset: CGSize(width: s * 0.02, height: -s * 0.03), blur: s * 0.06, color: NSColor.black.withAlphaComponent(0.35).cgColor)
-    ctx.setFillColor(NSColor(calibratedRed: 0.95, green: 0.92, blue: 0.85, alpha: 1).cgColor)
-    ctx.fillEllipse(in: CGRect(x: c.x - r, y: c.y - r, width: r * 2, height: r * 2))
+    if let king {
+        let h = tile.height * 1.25
+        let w = h * king.size.width / king.size.height
+        king.draw(in: CGRect(x: tile.midX - w / 2, y: tile.minY - h * 0.18, width: w, height: h))
+    }
+    // Gloss
+    ctx.setFillColor(NSColor.white.withAlphaComponent(0.12).cgColor)
+    ctx.fillEllipse(in: CGRect(x: tile.minX - tile.width * 0.2, y: tile.midY + tile.height * 0.18, width: tile.width * 1.4, height: tile.height * 0.7))
 
     NSGraphicsContext.restoreGraphicsState()
     if let png = rep.representation(using: .png, properties: [:]) {
@@ -100,9 +123,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0</string>
+  <string>2.0</string>
   <key>CFBundleVersion</key>
-  <string>1</string>
+  <string>2</string>
   <key>LSMinimumSystemVersion</key>
   <string>14.0</string>
   <key>NSHighResolutionCapable</key>

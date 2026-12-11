@@ -1,0 +1,12 @@
+{
+  "anchorX": 0.5,
+  "anchorY": 0.7083775997161865,
+  "pxWidth": 512,
+  "pxHeight": 768,
+  "unitsPerImageHeight": 1.95,
+  "cameraElevation": 52.0,
+  "sets": [
+    "chrome",
+    "holo"
+  ]
+}

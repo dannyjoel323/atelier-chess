@@ -5,14 +5,20 @@ public struct PreferencesView: View {
 
     public var body: some View {
         Form {
-            Section("Board & Acoustics") {
+            Section("Style & Audio") {
                 Picker("Board Edition", selection: $state.boardEdition) {
-                    ForEach(BoardEdition.allCases) { ed in
+                    ForEach(BoardEdition.allCases.filter { state.isUnlocked($0) }) { ed in
                         Text(ed.title).tag(ed)
                     }
                 }
                 Toggle("Show Rank & File Coordinates", isOn: $state.showCoordinates)
-                Toggle("Wooden Piece Acoustic Sounds", isOn: $state.soundEnabled)
+                Picker("Piece Set", selection: $state.pieceSet) {
+                    ForEach(PieceSet.allCases.filter { state.isUnlocked($0) }) { set in
+                        Text(set.title).tag(set)
+                    }
+                }
+                Toggle("Synth Sound Effects", isOn: $state.soundEnabled)
+                Toggle("Arcade Music", isOn: $state.musicEnabled)
                 Toggle("Blindfold Visualization Mode", isOn: $state.blindfoldMode)
             }
 

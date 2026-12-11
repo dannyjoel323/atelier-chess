@@ -125,10 +125,11 @@ enum AtelierChessMain {
     @MainActor
     static func generateRetinaSnapshots(to dirPath: String) async {
         try? FileManager.default.createDirectory(atPath: dirPath, withIntermediateDirectories: true)
+        ChessAppState.isSandbox = true
         let state = ChessAppState.shared
 
         func renderView(_ view: NSView, size: CGSize, file: String) {
-            view.appearance = NSAppearance(named: .aqua)
+            view.appearance = NSAppearance(named: .darkAqua)
             view.frame = CGRect(origin: .zero, size: size)
             view.layoutSubtreeIfNeeded()
             guard let rep = view.bitmapImageRepForCachingDisplay(in: view.bounds) else { return }
@@ -138,30 +139,67 @@ enum AtelierChessMain {
             }
         }
 
-        // Snapshot 1: Pure gallery window matching media_1796989145482_f0aa2ab7.jpg
-        state.boardEdition = .studio
         state.isInspectorOpen = false
         state.showCoordinates = false
+        state.boardEdition = .cyber
+        state.screen = .hub
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "hub.png")
+
         var pos1 = ChessPosition()
         for san in ["e4", "c5", "Nf3", "d6", "d4", "cxd4", "Nxd4", "Nf6", "Nc3", "a6"] {
             if let m = pos1.move(san: san) { pos1 = pos1.applying(m) }
         }
         state.position = pos1
-        let hosting1 = NSHostingView(rootView: MainStudioView(state: state))
-        renderView(hosting1, size: CGSize(width: 920, height: 840), file: "board_clean.png")
+        state.screen = .game
+        state.session = .gauntlet(stage: 3)
+        state.personality = .strategist
+        state.timeControl = .rapid10
+        state.clockWhiteSec = 547; state.clockBlackSec = 571
+        state.combo = 3
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "game_cyber.png")
 
-        // Snapshot 2: Heritage Walnut & Boxwood edition
-        state.boardEdition = .heritage
-        state.showCoordinates = true
-        let hosting2 = NSHostingView(rootView: MainStudioView(state: state))
-        renderView(hosting2, size: CGSize(width: 920, height: 840), file: "board_wood.png")
+        state.boardEdition = .bubblegum
+        state.pieceSet = .holo
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "game_bubblegum.png")
 
-        // Snapshot 3: Clean side drawer open
-        state.boardEdition = .studio
-        state.showCoordinates = false
+        state.boardEdition = .ice
+        state.pieceSet = .chrome
         state.isInspectorOpen = true
         state.activeTab = .coach
-        let hosting3 = NSHostingView(rootView: MainStudioView(state: state))
-        renderView(hosting3, size: CGSize(width: 1120, height: 840), file: "board_inspector.png")
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1300, height: 880), file: "game_drawer.png")
+
+        // Scripted play-test: real moves through the click API, engine grading, mate FX and result screen.
+        func wait(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1_000_000_000)) }
+        func click(_ alg: String) { if let sq = SquareCoord(algebraic: alg) { state.selectOrMove(square: sq) } }
+        state.isInspectorOpen = false
+        state.boardEdition = .cyber
+        state.startGauntlet(stage: 0)
+        state.bossIntro = nil
+        click("e2"); click("e4")
+        print("playtest: after e4 history=\(state.history.map(\.san))")
+        for _ in 0..<40 where state.history.count < 2 { await wait(0.25) }
+        print("playtest: AI replied history=\(state.history.map(\.san)) toast=\(state.moveToast?.title ?? "-") combo=\(state.combo)")
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "play_move.png")
+
+        state.startGauntlet(stage: 0)
+        state.bossIntro = nil
+        state.loadStudyPosition(fen: "6k1/5ppp/8/8/8/8/5PPP/3R2K1 w - - 0 1")
+        state.studyMode = false
+        click("d1")
+        print("playtest: legal targets from d1 = \(state.legalTargets.count)")
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "play_select.png")
+        click("d8")
+        print("playtest: outcome=\(state.outcomeText ?? "none")")
+        for _ in 0..<20 where state.matchResult == nil { await wait(0.2) }
+        print("playtest: result=\(state.matchResult?.headline ?? "nil") xp=\(state.matchResult?.xpGained ?? -1) next=\(state.matchResult?.nextBoss?.shortName ?? "-") cleared=\(state.profile.gauntletCleared)")
+        await wait(0.6)
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "play_result.png")
+
+        state.matchResult = nil
+        state.startPuzzleRush()
+        await wait(0.5)
+        print("playtest: rush puzzle=\(state.currentRushPuzzle?.id ?? "nil") time=\(state.rush?.timeLeft ?? -1)")
+        renderView(NSHostingView(rootView: MainStudioView(state: state)), size: CGSize(width: 1080, height: 880), file: "play_rush.png")
+        await StockfishEngine.shared.shutdown()
     }
 }

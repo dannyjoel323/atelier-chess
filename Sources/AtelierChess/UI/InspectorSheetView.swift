@@ -16,11 +16,12 @@ public struct InspectorSheetView: View {
     @State private var puzzleHintVisible = false
     @State private var convertedMsg: String? = nil
 
-    private let paperBg = Color(red: 0.980, green: 0.973, blue: 0.949) // #FAF8F2
-    private let cardBg = Color(red: 0.953, green: 0.941, blue: 0.906)  // #F3F0E7
-    private let borderCol = Color(red: 0.88, green: 0.85, blue: 0.79)
-    private let inkPrimary = Color(red: 0.14, green: 0.13, blue: 0.12)
-    private let inkMuted = Color(red: 0.45, green: 0.43, blue: 0.39)
+    private let paperBg = Color(red: 0.07, green: 0.04, blue: 0.16).opacity(0.92)
+    private let cardBg = Color.white.opacity(0.07)
+    private let fieldBg = Color.white.opacity(0.12)
+    private let borderCol = Color.white.opacity(0.14)
+    private let inkPrimary = Color.white
+    private let inkMuted = Y2K.inkMuted
 
     public var body: some View {
         VStack(spacing: 0) {
@@ -37,14 +38,15 @@ public struct InspectorSheetView: View {
                             .foregroundColor(state.activeTab == tab ? inkPrimary : inkMuted)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 6)
-                            .background(state.activeTab == tab ? cardBg : Color.clear)
-                            .cornerRadius(6)
+                            .background(state.activeTab == tab ? Color.white.opacity(0.14) : Color.clear)
+                            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(state.activeTab == tab ? Y2K.cyan.opacity(0.7) : .clear))
+                            .cornerRadius(8)
                     }
                     .buttonStyle(.plain)
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 14)
+            .padding(.top, 46)
             .padding(.bottom, 10)
 
             Divider().overlay(borderCol)
@@ -122,18 +124,20 @@ public struct InspectorSheetView: View {
                             return
                         }
                         customFENError = nil
+                        state.session = .quickMatch
                         state.startNewGame(customFEN: customFENInput)
                     } else {
+                        state.session = state.playMode == .passAndPlay ? .passAndPlay : .quickMatch
                         state.startNewGame()
                     }
                 } label: {
-                    Text("Start New Match")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.white)
+                    Text("START NEW MATCH")
+                        .font(Y2K.label(12, .black))
+                        .foregroundColor(Y2K.space)
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 7)
-                        .background(inkPrimary)
-                        .cornerRadius(7)
+                        .padding(.vertical, 8)
+                        .background(Y2K.holo)
+                        .cornerRadius(10)
                 }
                 .buttonStyle(.plain)
             }
@@ -218,12 +222,18 @@ public struct InspectorSheetView: View {
 
             // Board Edition
             VStack(alignment: .leading, spacing: 6) {
-                Text("Physical Board Edition")
+                Text("Board Theme & Pieces")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(inkMuted)
                 Picker("Edition", selection: $state.boardEdition) {
-                    ForEach(BoardEdition.allCases) { ed in
+                    ForEach(BoardEdition.allCases.filter { state.isUnlocked($0) }) { ed in
                         Text(ed.title).tag(ed)
+                    }
+                }
+                .labelsHidden()
+                Picker("Pieces", selection: $state.pieceSet) {
+                    ForEach(PieceSet.allCases.filter { state.isUnlocked($0) }) { set in
+                        Text(set.title).tag(set)
                     }
                 }
                 .labelsHidden()
@@ -295,7 +305,7 @@ public struct InspectorSheetView: View {
                                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                     .padding(.horizontal, 8)
                                     .padding(.vertical, 4)
-                                    .background(Color.white)
+                                    .background(fieldBg)
                                     .cornerRadius(4)
                                 }
                             }
@@ -481,7 +491,7 @@ public struct InspectorSheetView: View {
                         }
                         Text(g.players).font(.system(size: 10)).foregroundColor(inkMuted)
                         if let note = g.annotations[gamePly] {
-                            Text(note).font(.system(size: 11)).foregroundColor(inkPrimary).padding(7).background(Color.white).cornerRadius(6)
+                            Text(note).font(.system(size: 11)).foregroundColor(inkPrimary).padding(7).background(fieldBg).cornerRadius(6)
                         }
                         HStack {
                             actionButton("Prev") {
@@ -569,7 +579,7 @@ public struct InspectorSheetView: View {
                         .font(.system(size: 11))
                         .foregroundColor(inkPrimary)
                         .padding(7)
-                        .background(Color.white)
+                        .background(fieldBg)
                         .cornerRadius(6)
                 }
 
@@ -578,7 +588,7 @@ public struct InspectorSheetView: View {
                         .font(.system(size: 11))
                         .foregroundColor(inkPrimary)
                         .padding(7)
-                        .background(Color.white)
+                        .background(fieldBg)
                         .cornerRadius(6)
                 }
             }
@@ -676,7 +686,7 @@ public struct InspectorSheetView: View {
                     .font(.system(size: 10, design: .monospaced))
                     .frame(height: 68)
                     .padding(4)
-                    .background(Color.white)
+                    .background(fieldBg)
                     .cornerRadius(6)
 
                 HStack(spacing: 6) {
@@ -686,13 +696,13 @@ public struct InspectorSheetView: View {
                     Button {
                         state.runPGNReview(pgnInput)
                     } label: {
-                        Text(state.isReviewRunning ? state.reviewProgressText : "Review Game")
-                            .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.white)
+                        Text(state.isReviewRunning ? state.reviewProgressText : "REVIEW GAME")
+                            .font(Y2K.label(11, .black))
+                            .foregroundColor(Y2K.space)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .background(inkPrimary)
-                            .cornerRadius(6)
+                            .padding(.vertical, 7)
+                            .background(Y2K.holo)
+                            .cornerRadius(8)
                     }
                     .buttonStyle(.plain)
                     .disabled(state.isReviewRunning || pgnInput.trimmingCharacters(in: .whitespaces).isEmpty)
@@ -714,7 +724,7 @@ public struct InspectorSheetView: View {
                     }
                     .buttonStyle(.plain)
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(Color(red: 0.45, green: 0.34, blue: 0.16))
+                    .foregroundColor(Y2K.pink)
 
                     if let msg = convertedMsg {
                         Text(msg).font(.system(size: 10)).foregroundColor(inkMuted)
@@ -769,7 +779,7 @@ private struct WrapButtons: View {
                     .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 4)
-                    .background(Color.white)
+                    .background(Color.white.opacity(0.12))
                     .cornerRadius(5)
             }
         }
